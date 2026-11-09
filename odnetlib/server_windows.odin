@@ -6,6 +6,23 @@ import "core:sync"
 import "core:thread"
 import win "core:sys/windows"
 
+foreign import kernel32 "system:kernel32.lib"
+
+SLIST_ENTRY :: struct #align(16) {
+	Next: ^SLIST_ENTRY,
+}
+
+SLIST_HEADER :: struct #align(16) {
+	Alignment: u128,
+}
+
+@(default_calling_convention="stdcall")
+foreign kernel32 {
+	InitializeSListHead       :: proc(ListHead: ^SLIST_HEADER) ---
+	InterlockedPushEntrySList :: proc(ListHead: ^SLIST_HEADER, ListEntry: ^SLIST_ENTRY) -> ^SLIST_ENTRY ---
+	InterlockedPopEntrySList  :: proc(ListHead: ^SLIST_HEADER) -> ^SLIST_ENTRY ---
+}
+
 SO_UPDATE_ACCEPT_CONTEXT :: 0x700B
 NUM_PREPOST_ACCEPTS      :: 128
 MAX_GQCS_ENTRIES         :: 64
@@ -31,8 +48,8 @@ Windows_Engine :: struct {
 	iocp:            win.HANDLE,
 	listen_socket:   win.SOCKET,
 	pool:            Connection_Pool,
-	pool_mutex:      sync.Mutex,
-	free_slots:      [dynamic]int,
+	slist_head:      SLIST_HEADER,
+	slist_entries:   []SLIST_ENTRY,
 	read_contexts:   []Overlapped_Context,
 	write_contexts:  []Overlapped_Context,
 	accept_contexts: [NUM_PREPOST_ACCEPTS]Overlapped_Context,
@@ -87,10 +104,12 @@ win_update_accept_context :: proc(client: win.SOCKET, listener: win.SOCKET) -> b
 }
 
 win_acquire_connection :: proc(engine: ^Windows_Engine) -> ^Connection {
-	sync.lock(&engine.pool_mutex)
-	defer sync.unlock(&engine.pool_mutex)
-	if len(engine.free_slots) == 0 do return nil
-	idx := pop(&engine.free_slots)
+	popped := InterlockedPopEntrySList(&engine.slist_head)
+	if popped == nil do return nil
+
+	idx := int((cast(uintptr)popped - cast(uintptr)&engine.slist_entries[0]) / size_of(SLIST_ENTRY))
+	if idx < 0 || idx >= len(engine.pool.connections) do return nil
+
 	conn := &engine.pool.connections[idx]
 	conn.state = .Accepted
 	connection_reset(conn)
@@ -105,9 +124,7 @@ win_release_connection :: proc(engine: ^Windows_Engine, conn: ^Connection) {
 	}
 	conn.state = .Free
 	stats_dec_connection(&engine.server.stats)
-	sync.lock(&engine.pool_mutex)
-	append(&engine.free_slots, conn.id)
-	sync.unlock(&engine.pool_mutex)
+	InterlockedPushEntrySList(&engine.slist_head, &engine.slist_entries[conn.id])
 }
 
 win_post_accept :: proc(engine: ^Windows_Engine, ctx: ^Overlapped_Context) -> bool {
@@ -427,9 +444,10 @@ start_windows_server :: proc(server: ^Server) {
 		4096,
 	)
 
-	engine.free_slots = make([dynamic]int, 0, server.config.max_connections)
+	InitializeSListHead(&engine.slist_head)
+	engine.slist_entries = make([]SLIST_ENTRY, server.config.max_connections)
 	for i := server.config.max_connections - 1; i >= 0; i -= 1 {
-		append(&engine.free_slots, i)
+		InterlockedPushEntrySList(&engine.slist_head, &engine.slist_entries[i])
 	}
 
 	engine.read_contexts = make([]Overlapped_Context, server.config.max_connections)
