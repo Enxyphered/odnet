@@ -108,20 +108,27 @@ lin_release_connection :: proc(engine: ^Linux_Engine, conn: ^Connection) {
 	sync.unlock(&engine.pool_mutex)
 }
 
+lin_close_connection :: proc(worker: ^Linux_Worker, engine: ^Linux_Engine, conn: ^Connection, client_fd: linux.Fd) {
+	_ = linux.epoll_ctl(worker.epfd, .DEL, client_fd, nil)
+	lin_release_connection(engine, conn)
+}
+
 lin_flush_send_buf :: proc(worker: ^Linux_Worker, engine: ^Linux_Engine, conn: ^Connection, client_fd: linux.Fd) -> bool {
 	for conn.send_pos < conn.send_len {
-		wn, w_err := linux.write(client_fd, conn.send_buf[conn.send_pos : conn.send_len])
+		wn, w_err := linux.send(client_fd, conn.send_buf[conn.send_pos : conn.send_len], {.NOSIGNAL})
 		if w_err == .EINTR do continue
 		if w_err == .EAGAIN || w_err == .EWOULDBLOCK {
+			conn.state = .Writing
 			mod_ev: linux.EPoll_Event
 			mod_ev.events = {.IN, .OUT, .ET, .RDHUP}
 			mod_ev.data.u64 = u64(conn.id)
-			linux.epoll_ctl(worker.epfd, .MOD, client_fd, &mod_ev)
+			if linux.epoll_ctl(worker.epfd, .MOD, client_fd, &mod_ev) != .NONE {
+				lin_close_connection(worker, engine, conn, client_fd)
+			}
 			return false
 		}
-		if w_err != .NONE {
-			linux.epoll_ctl(worker.epfd, .DEL, client_fd, nil)
-			lin_release_connection(engine, conn)
+		if w_err != .NONE || wn <= 0 {
+			lin_close_connection(worker, engine, conn, client_fd)
 			return false
 		}
 		conn.send_pos += wn
@@ -140,20 +147,20 @@ lin_send_error_response :: proc(worker: ^Linux_Worker, engine: ^Linux_Engine, co
 
 	written, ok_ser := serialize_response(&res, conn.send_buf)
 	if !ok_ser {
-		linux.epoll_ctl(worker.epfd, .DEL, client_fd, nil)
-		lin_release_connection(engine, conn)
+		lin_close_connection(worker, engine, conn, client_fd)
 		return
 	}
 	conn.send_len = written
 	conn.send_pos = 0
 
 	if lin_flush_send_buf(worker, engine, conn, client_fd) {
-		linux.epoll_ctl(worker.epfd, .DEL, client_fd, nil)
-		lin_release_connection(engine, conn)
+		lin_close_connection(worker, engine, conn, client_fd)
 	}
 }
 
 lin_process_recv_buffer :: proc(worker: ^Linux_Worker, engine: ^Linux_Engine, conn: ^Connection, client_fd: linux.Fd) {
+	if conn.state == .Writing || conn.send_pos < conn.send_len do return
+
 	for conn.recv_len > 0 && conn.state != .Free {
 		req: Request
 		consumed, status := parse_request(conn.recv_buf[:conn.recv_len], &req)
@@ -182,8 +189,7 @@ lin_process_recv_buffer :: proc(worker: ^Linux_Worker, engine: ^Linux_Engine, co
 
 			written, ok_ser := serialize_response(&res, conn.send_buf)
 			if !ok_ser {
-				linux.epoll_ctl(worker.epfd, .DEL, client_fd, nil)
-				lin_release_connection(engine, conn)
+				lin_close_connection(worker, engine, conn, client_fd)
 				return
 			}
 
@@ -201,10 +207,10 @@ lin_process_recv_buffer :: proc(worker: ^Linux_Worker, engine: ^Linux_Engine, co
 			}
 
 			if conn.keep_alive {
+				conn.state = .Reading
 				connection_reset_request(conn)
 			} else {
-				linux.epoll_ctl(worker.epfd, .DEL, client_fd, nil)
-				lin_release_connection(engine, conn)
+				lin_close_connection(worker, engine, conn, client_fd)
 				return
 			}
 		}
@@ -232,11 +238,16 @@ lin_worker_reactor_proc :: proc(data: rawptr) {
 				for {
 					client_addr: linux.Sock_Addr_In
 					client_fd, acc_err := linux.accept(worker.listen_fd, &client_addr, {.NONBLOCK, .CLOEXEC})
-					if acc_err == .EINTR do continue
+					if acc_err == .EINTR || acc_err == .ECONNABORTED || acc_err == .EPROTO || acc_err == .ENETDOWN || acc_err == .EHOSTUNREACH {
+						continue
+					}
 					if acc_err == .EAGAIN || acc_err == .EWOULDBLOCK do break
 					if acc_err != .NONE do break
 
-					lin_set_socket_options(client_fd)
+					if !lin_set_socket_options(client_fd) {
+						linux.close(client_fd)
+						continue
+					}
 
 					conn := lin_acquire_connection(engine)
 					if conn == nil {
@@ -264,47 +275,64 @@ lin_worker_reactor_proc :: proc(data: rawptr) {
 			client_fd := linux.Fd(conn.socket)
 
 			if .ERR in ev.events {
-				linux.epoll_ctl(worker.epfd, .DEL, client_fd, nil)
-				lin_release_connection(engine, conn)
+				lin_close_connection(worker, engine, conn, client_fd)
 				continue
 			}
 
 			if .IN in ev.events {
 				read_err := false
 				peer_closed := false
-				for {
-					rem := len(conn.recv_buf) - conn.recv_len
-					if rem <= 0 do break
+				for conn.state != .Free {
+					buffer_full := false
+					for {
+						rem := len(conn.recv_buf) - conn.recv_len
+						if rem <= 0 {
+							buffer_full = true
+							break
+						}
 
-					n, r_err := linux.read(client_fd, conn.recv_buf[conn.recv_len:])
-					if r_err == .EINTR do continue
-					if r_err == .EAGAIN || r_err == .EWOULDBLOCK do break
-					if r_err != .NONE {
-						read_err = true
+						n, r_err := linux.read(client_fd, conn.recv_buf[conn.recv_len:])
+						if r_err == .EINTR do continue
+						if r_err == .EAGAIN || r_err == .EWOULDBLOCK do break
+						if r_err != .NONE {
+							read_err = true
+							break
+						}
+						if n == 0 {
+							peer_closed = true
+							break
+						}
+						conn.recv_len += n
+						stats_add_bytes_recv(&engine.server.stats, n)
+					}
+
+					if read_err {
+						lin_close_connection(worker, engine, conn, client_fd)
 						break
 					}
-					if n == 0 {
-						peer_closed = true
+
+					if conn.recv_len > 0 && conn.state != .Writing && conn.send_pos >= conn.send_len {
+						lin_process_recv_buffer(worker, engine, conn, client_fd)
+					}
+
+					if conn.state == .Free || peer_closed {
 						break
 					}
-					conn.recv_len += n
-					stats_add_bytes_recv(&engine.server.stats, n)
+
+					// Drain remaining kernel buffer data if recv_buf filled before EAGAIN and space was freed.
+					if buffer_full && conn.state != .Writing && conn.recv_len < len(conn.recv_buf) {
+						continue
+					}
+					break
 				}
 
-				if read_err {
-					linux.epoll_ctl(worker.epfd, .DEL, client_fd, nil)
-					lin_release_connection(engine, conn)
+				if conn.state == .Free {
 					continue
 				}
 
-				if conn.recv_len > 0 {
-					lin_process_recv_buffer(worker, engine, conn, client_fd)
-				}
-
-				if peer_closed && conn.state != .Free {
+				if peer_closed {
 					if conn.send_pos >= conn.send_len {
-						linux.epoll_ctl(worker.epfd, .DEL, client_fd, nil)
-						lin_release_connection(engine, conn)
+						lin_close_connection(worker, engine, conn, client_fd)
 						continue
 					}
 					conn.keep_alive = false
@@ -313,19 +341,22 @@ lin_worker_reactor_proc :: proc(data: rawptr) {
 
 			if .OUT in ev.events && conn.state != .Free {
 				if lin_flush_send_buf(worker, engine, conn, client_fd) {
-					mod_ev: linux.EPoll_Event
-					mod_ev.events = {.IN, .ET, .RDHUP}
-					mod_ev.data.u64 = u64(conn.id)
-					linux.epoll_ctl(worker.epfd, .MOD, client_fd, &mod_ev)
-
 					if conn.keep_alive {
+						mod_ev: linux.EPoll_Event
+						mod_ev.events = {.IN, .ET, .RDHUP}
+						mod_ev.data.u64 = u64(conn.id)
+						if linux.epoll_ctl(worker.epfd, .MOD, client_fd, &mod_ev) != .NONE {
+							lin_close_connection(worker, engine, conn, client_fd)
+							continue
+						}
+
+						conn.state = .Reading
 						connection_reset_request(conn)
 						if conn.recv_len > 0 {
 							lin_process_recv_buffer(worker, engine, conn, client_fd)
 						}
 					} else {
-						linux.epoll_ctl(worker.epfd, .DEL, client_fd, nil)
-						lin_release_connection(engine, conn)
+						lin_close_connection(worker, engine, conn, client_fd)
 					}
 				}
 			}
@@ -334,8 +365,7 @@ lin_worker_reactor_proc :: proc(data: rawptr) {
 				if conn.send_pos < conn.send_len && .HUP not_in ev.events {
 					conn.keep_alive = false
 				} else {
-					linux.epoll_ctl(worker.epfd, .DEL, client_fd, nil)
-					lin_release_connection(engine, conn)
+					lin_close_connection(worker, engine, conn, client_fd)
 				}
 			}
 		}
