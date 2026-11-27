@@ -14,6 +14,19 @@ test_escape_html :: proc(t: ^testing.T) {
 	expected := "&lt;script&gt;alert(&quot;XSS &amp; &#39;hello&#39;&quot;);&lt;/script&gt;"
 
 	testing.expect_value(t, result, expected)
+
+	// Edge cases: empty string, pre-escaped entities, multi-byte UTF-8
+	strings.builder_reset(&b)
+	escape_html(&b, "")
+	testing.expect_value(t, strings.to_string(b), "")
+
+	strings.builder_reset(&b)
+	escape_html(&b, "&amp;")
+	testing.expect_value(t, strings.to_string(b), "&amp;amp;")
+
+	strings.builder_reset(&b)
+	escape_html(&b, "héllo 🌍 & <world>")
+	testing.expect_value(t, strings.to_string(b), "héllo 🌍 &amp; &lt;world&gt;")
 }
 
 @(test)
@@ -30,6 +43,9 @@ test_escape_string :: proc(t: ^testing.T) {
 	escape_html(nil, "ignored")
 	write_raw(nil, "ignored")
 	write_escaped(nil, "ignored")
+	testing.expect_value(t, escape_string("", context.temp_allocator), "")
+	testing.expect_value(t, escape_string("&amp;", context.temp_allocator), "&amp;amp;")
+	testing.expect_value(t, escape_string("café 🚀 \"ok\"", context.temp_allocator), "café 🚀 &quot;ok&quot;")
 }
 
 @(test)
@@ -54,4 +70,14 @@ test_response_set_html :: proc(t: ^testing.T) {
 	testing.expect_value(t, res.status, http.Status_Code.OK)
 	testing.expect_value(t, res.content_type, "text/html; charset=utf-8")
 	testing.expect_value(t, string(res.body), "<h1>Hello</h1>")
+
+	// Preserve non-zero status code
+	res_created: http.Response
+	http.response_init(&res_created)
+	res_created.status = http.Status_Code.Created
+
+	response_set_html(&res_created, "<p>Created</p>")
+	testing.expect_value(t, res_created.status, http.Status_Code.Created)
+	testing.expect_value(t, res_created.content_type, "text/html; charset=utf-8")
+	testing.expect_value(t, string(res_created.body), "<p>Created</p>")
 }

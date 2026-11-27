@@ -6,6 +6,7 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 
+@(private="file")
 test_static_cache_mutex: sync.Mutex
 
 @(test)
@@ -41,11 +42,40 @@ test_clean_relative_path_security :: proc(t: ^testing.T) {
 	clean_leading, ok_leading := clean_relative_path("/\\css/app.css")
 	testing.expect(t, ok_leading, "Expected leading slashes to be stripped cleanly")
 	testing.expect_value(t, clean_leading, "css/app.css")
+
+	_, ok_mid_traversal := clean_relative_path("css/../../secret.txt")
+	testing.expect(t, !ok_mid_traversal, "Expected mid-path .. traversal to be rejected")
+
+	_, ok_trailing_traversal := clean_relative_path("css/..")
+	testing.expect(t, !ok_trailing_traversal, "Expected trailing .. traversal to be rejected")
+
+	_, ok_exact_dotdot := clean_relative_path("..")
+	testing.expect(t, !ok_exact_dotdot, "Expected exact .. to be rejected")
+
+	clean_double_dot, ok_double_dot := clean_relative_path("v1..2.css")
+	testing.expect(t, ok_double_dot, "Expected filename containing .. to be valid")
+	testing.expect_value(t, clean_double_dot, "v1..2.css")
+
+	clean_dot, ok_dot := clean_relative_path(".")
+	testing.expect(t, ok_dot, "Expected single dot path to be valid")
+	testing.expect_value(t, clean_dot, ".")
+
+	clean_empty, ok_empty := clean_relative_path("")
+	testing.expect(t, ok_empty, "Expected empty path to be valid")
+	testing.expect_value(t, clean_empty, "")
+
+	clean_slashes, ok_slashes := clean_relative_path("/\\//")
+	testing.expect(t, ok_slashes, "Expected slash-only path to normalize to empty")
+	testing.expect_value(t, clean_slashes, "")
+
+	_, ok_colon := clean_relative_path("foo:bar.txt")
+	testing.expect(t, !ok_colon, "Expected colon in path to be rejected")
 }
 
 @(test)
 test_serve_file_caching_and_304 :: proc(t: ^testing.T) {
 	sync.guard(&test_static_cache_mutex)
+	defer free_all(context.temp_allocator)
 	defer reset_static_cache()
 	test_file := "test_static_caching_304.txt"
 	write_err := os.write_entire_file(test_file, transmute([]u8)string("initial content"))
@@ -62,6 +92,7 @@ test_serve_file_caching_and_304 :: proc(t: ^testing.T) {
 	ok := serve_file(&req, &res, test_file)
 	testing.expect(t, ok, "serve_file should succeed")
 	testing.expect_value(t, res.status, Status_Code.OK)
+	testing.expect_value(t, res.content_type, "text/plain; charset=utf-8")
 	testing.expect_value(t, string(res.body), "initial content")
 
 	etag, has_etag := "", false
@@ -78,6 +109,7 @@ test_serve_file_caching_and_304 :: proc(t: ^testing.T) {
 	testing.expect(t, has_etag, "Expected ETag header")
 	testing.expect(t, has_last_mod, "Expected Last-Modified header")
 	testing.expect(t, has_cache_ctrl, "Expected Cache-Control header")
+	testing.expect_value(t, cache_ctrl, "public, max-age=3600")
 
 	// 2. Conditional request with matching If-None-Match -> 304 Not Modified
 	req_cached := Request{method = .GET, path = "/test_static_caching_304.txt"}
@@ -125,11 +157,23 @@ test_serve_file_caching_and_304 :: proc(t: ^testing.T) {
 	testing.expect(t, ok_after, "serve_file should succeed after update")
 	testing.expect_value(t, res_after_update.status, Status_Code.OK)
 	testing.expect_value(t, string(res_after_update.body), "updated content v2")
+
+	new_etag, has_new_etag := "", false
+	for i in 0 ..< res_after_update.num_headers {
+		if res_after_update.headers[i].name == "ETag" {
+			new_etag = res_after_update.headers[i].value
+			has_new_etag = true
+			break
+		}
+	}
+	testing.expect(t, has_new_etag, "Expected ETag header after update")
+	testing.expect(t, new_etag != etag, "Expected rotated ETag after file update")
 }
 
 @(test)
 test_in_memory_static_caching :: proc(t: ^testing.T) {
 	sync.guard(&test_static_cache_mutex)
+	defer free_all(context.temp_allocator)
 	defer reset_static_cache()
 	test_file := "test_static_memory_cached.css"
 	write_err := os.write_entire_file(test_file, transmute([]u8)string(".btn { color: red; }"))
@@ -179,6 +223,7 @@ test_in_memory_static_caching :: proc(t: ^testing.T) {
 @(test)
 test_serve_file_head_and_missing :: proc(t: ^testing.T) {
 	sync.guard(&test_static_cache_mutex)
+	defer free_all(context.temp_allocator)
 	defer reset_static_cache()
 
 	// Missing file returns false
@@ -206,18 +251,26 @@ test_serve_file_head_and_missing :: proc(t: ^testing.T) {
 	testing.expect_value(t, res_head.content_type, "text/plain; charset=utf-8")
 
 	has_etag := false
+	content_length, has_content_length := "", false
 	for i in 0 ..< res_head.num_headers {
-		if res_head.headers[i].name == "ETag" {
+		h := res_head.headers[i]
+		if h.name == "ETag" {
 			has_etag = true
-			break
+		}
+		if h.name == "Content-Length" {
+			content_length = h.value
+			has_content_length = true
 		}
 	}
 	testing.expect(t, has_etag, "HEAD response should include ETag header")
+	testing.expect(t, has_content_length, "HEAD response should include Content-Length header")
+	testing.expect_value(t, content_length, "12")
 }
 
 @(test)
 test_serve_file_directory_index :: proc(t: ^testing.T) {
 	sync.guard(&test_static_cache_mutex)
+	defer free_all(context.temp_allocator)
 	defer reset_static_cache()
 
 	test_dir := "test_static_index_dir"
@@ -263,6 +316,7 @@ test_serve_file_directory_index :: proc(t: ^testing.T) {
 @(test)
 test_static_cache_in_memory_eviction_protection :: proc(t: ^testing.T) {
 	sync.guard(&test_static_cache_mutex)
+	defer free_all(context.temp_allocator)
 	defer reset_static_cache()
 
 	// Fill MAX_CACHED_FILES - 1 slots with in_memory = true and 1 slot with in_memory = false
@@ -447,4 +501,66 @@ test_windows_case_insensitive_cache_and_mount_matching :: proc(t: ^testing.T) {
 		testing.expect_value(t, res.status, Status_Code.OK)
 		testing.expect_value(t, string(res.body), "case cache")
 	}
+}
+
+@(test)
+test_serve_file_non_matching_if_none_match :: proc(t: ^testing.T) {
+	sync.guard(&test_static_cache_mutex)
+	defer free_all(context.temp_allocator)
+	defer reset_static_cache()
+
+	test_file := "test_static_inm_mismatch.txt"
+	write_err := os.write_entire_file(test_file, transmute([]u8)string("fresh body"))
+	testing.expect(t, write_err == nil, "write_entire_file should succeed")
+	if write_err != nil do return
+	defer {
+		rm_err := os.remove(test_file)
+		testing.expect(t, rm_err == nil, "cleanup should remove test file")
+	}
+
+	req := Request{method = .GET, path = "/test_static_inm_mismatch.txt"}
+	req.headers[0] = Header{name = "If-None-Match", value = "\"non-matching-etag\""}
+	req.num_headers = 1
+	res: Response
+
+	ok := serve_file(&req, &res, test_file)
+	testing.expect(t, ok, "serve_file should succeed on non-matching If-None-Match")
+	testing.expect_value(t, res.status, Status_Code.OK)
+	testing.expect_value(t, string(res.body), "fresh body")
+}
+
+@(test)
+test_serve_file_immutable_cache_control :: proc(t: ^testing.T) {
+	sync.guard(&test_static_cache_mutex)
+	defer free_all(context.temp_allocator)
+	defer reset_static_cache()
+
+	test_file := "test_static_immutable.css"
+	write_err := os.write_entire_file(test_file, transmute([]u8)string("body { margin: 0; }"))
+	testing.expect(t, write_err == nil, "write_entire_file should succeed")
+	if write_err != nil do return
+	defer {
+		rm_err := os.remove(test_file)
+		testing.expect(t, rm_err == nil, "cleanup should remove test file")
+	}
+
+	opts := DEFAULT_STATIC_OPTIONS
+	opts.immutable = true
+
+	req := Request{method = .GET, path = "/test_static_immutable.css"}
+	res: Response
+	ok := serve_file(&req, &res, test_file, opts)
+	testing.expect(t, ok, "serve_file should succeed with immutable option")
+	testing.expect_value(t, res.status, Status_Code.OK)
+
+	cache_ctrl, has_cache_ctrl := "", false
+	for i in 0 ..< res.num_headers {
+		if res.headers[i].name == "Cache-Control" {
+			cache_ctrl = res.headers[i].value
+			has_cache_ctrl = true
+			break
+		}
+	}
+	testing.expect(t, has_cache_ctrl, "Expected Cache-Control header")
+	testing.expect_value(t, cache_ctrl, "public, max-age=3600, immutable")
 }
