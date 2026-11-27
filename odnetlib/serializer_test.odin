@@ -202,3 +202,19 @@ test_serialize_small_buffer_bounds :: proc(t: ^testing.T) {
 	n_empty, ok_empty := serialize_response(&res, nil)
 	testing.expect(t, !ok_empty && n_empty == 0, "empty buffer must fail")
 }
+
+@(test)
+test_serialize_num_headers_bounds :: proc(t: ^testing.T) {
+	buf: [1024]u8
+
+	res: Response
+	response_init(&res)
+
+	res.num_headers = -1
+	n, ok := serialize_response(&res, buf[:])
+	testing.expect(t, !ok && n == 0, "negative num_headers must fail")
+
+	res.num_headers = len(res.headers) + 1
+	n, ok = serialize_response(&res, buf[:])
+	testing.expect(t, !ok && n == 0, "num_headers exceeding len(res.headers) must fail")
+}
