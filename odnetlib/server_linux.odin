@@ -6,13 +6,16 @@ import "core:sync"
 import "core:thread"
 import "core:sys/linux"
 
-MAX_EPOLL_EVENTS :: 64
-LISTENER_TOKEN   :: u64(0xFFFF_FFFF_FFFF_FFFF)
+MAX_EPOLL_EVENTS  :: 64
+LISTENER_TOKEN    :: u64(0xFFFF_FFFF_FFFF_FFFF)
+WAKEUP_TOKEN      :: u64(0xFFFF_FFFF_FFFF_FFFE)
+INVALID_SOCKET_FD :: ~uintptr(0)
 
 Linux_Worker :: struct {
 	id:        int,
 	epfd:      linux.Fd,
 	listen_fd: linux.Fd,
+	wakeup_fd: linux.Fd,
 	engine:    ^Linux_Engine,
 	running:   bool,
 }
@@ -89,6 +92,7 @@ lin_acquire_connection :: proc(engine: ^Linux_Engine) -> ^Connection {
 	idx := pop(&engine.free_slots)
 	conn := &engine.pool.connections[idx]
 	connection_reset_slot(conn)
+	conn.socket = INVALID_SOCKET_FD
 	conn.state = .Accepted
 	return conn
 }
@@ -98,9 +102,9 @@ lin_release_connection :: proc(engine: ^Linux_Engine, conn: ^Connection) {
 	prev := sync.atomic_exchange(&conn.state, Connection_State.Free)
 	if prev == .Free do return
 
-	if conn.socket != 0 {
+	if conn.socket != INVALID_SOCKET_FD {
 		linux.close(linux.Fd(conn.socket))
-		conn.socket = 0
+		conn.socket = INVALID_SOCKET_FD
 	}
 	stats_dec_connection(&engine.server.stats)
 	sync.lock(&engine.pool_mutex)
@@ -188,6 +192,7 @@ lin_process_recv_buffer :: proc(worker: ^Linux_Worker, engine: ^Linux_Engine, co
 			conn.keep_alive = res.keep_alive
 
 			written, ok_ser := serialize_response(&res, conn.send_buf)
+			free_all(context.temp_allocator)
 			if !ok_ser {
 				lin_close_connection(worker, engine, conn, client_fd)
 				return
@@ -222,7 +227,23 @@ lin_worker_reactor_proc :: proc(data: rawptr) {
 	engine := worker.engine
 	events: [MAX_EPOLL_EVENTS]linux.EPoll_Event
 
-	for sync.atomic_load(&worker.running) && sync.atomic_load(&engine.server.running) {
+	defer {
+		if worker.listen_fd >= 0 {
+			linux.close(worker.listen_fd)
+			worker.listen_fd = -1
+		}
+		if worker.epfd >= 0 {
+			linux.close(worker.epfd)
+			worker.epfd = -1
+		}
+		wfd := sync.atomic_exchange(&worker.wakeup_fd, linux.Fd(-1))
+		if wfd >= 0 {
+			linux.close(wfd)
+		}
+		free_all(context.temp_allocator)
+	}
+
+	reactor_loop: for sync.atomic_load(&worker.running) && sync.atomic_load(&engine.server.running) {
 		nfds, err := linux.epoll_wait(worker.epfd, raw_data(&events), i32(len(events)), -1)
 		if err != .NONE {
 			if !sync.atomic_load(&worker.running) || !sync.atomic_load(&engine.server.running) do break
@@ -230,8 +251,21 @@ lin_worker_reactor_proc :: proc(data: rawptr) {
 		}
 
 		for i in 0..<int(nfds) {
+			defer free_all(context.temp_allocator)
 			ev := &events[i]
 			token := ev.data.u64
+
+			if token == WAKEUP_TOKEN {
+				buf: [8]u8
+				wfd := sync.atomic_load(&worker.wakeup_fd)
+				if wfd >= 0 {
+					_, _ = linux.read(wfd, buf[:])
+				}
+				if !sync.atomic_load(&worker.running) || !sync.atomic_load(&engine.server.running) {
+					break reactor_loop
+				}
+				continue
+			}
 
 			if token == LISTENER_TOKEN {
 				// Drain accept queue
@@ -372,10 +406,37 @@ lin_worker_reactor_proc :: proc(data: rawptr) {
 	}
 }
 
+lin_destroy_engine :: proc(server: ^Server, engine: ^Linux_Engine) {
+	if engine == nil do return
+
+	for t in engine.workers {
+		thread.destroy(t)
+	}
+
+	for i in 0..<len(engine.pool.connections) {
+		conn := &engine.pool.connections[i]
+		if conn.state != .Free && conn.socket != INVALID_SOCKET_FD {
+			linux.close(linux.Fd(conn.socket))
+			conn.socket = INVALID_SOCKET_FD
+			conn.state = .Free
+		}
+	}
+
+	connection_pool_destroy(&engine.pool)
+	delete(engine.free_slots)
+	delete(engine.workers)
+	delete(engine.worker_states)
+
+	if server != nil {
+		sync.atomic_store(&server.platform_data, rawptr(nil))
+		sync.atomic_store(&server.running, false)
+	}
+	free(engine)
+}
+
 start_linux_server :: proc(server: ^Server) {
 	engine := new(Linux_Engine)
 	engine.server = server
-	server.platform_data = engine
 
 	engine.pool = connection_pool_create(
 		server.config.max_connections,
@@ -383,6 +444,9 @@ start_linux_server :: proc(server: ^Server) {
 		server.config.send_buffer_size,
 		4096,
 	)
+	for i in 0..<len(engine.pool.connections) {
+		engine.pool.connections[i].socket = INVALID_SOCKET_FD
+	}
 
 	engine.free_slots = make([dynamic]int, 0, server.config.max_connections)
 	for i := server.config.max_connections - 1; i >= 0; i -= 1 {
@@ -421,17 +485,44 @@ start_linux_server :: proc(server: ^Server) {
 			continue
 		}
 
+		wakeup_fd, w_err := linux.eventfd(0, {.NONBLOCK, .CLOEXEC})
+		if w_err != .NONE {
+			fmt.eprintln("[odnetlib:linux] Failed to create eventfd for worker", i)
+			linux.close(listen_fd)
+			linux.close(epfd)
+			continue
+		}
+
+		w_ev: linux.EPoll_Event
+		w_ev.events = {.IN}
+		w_ev.data.u64 = WAKEUP_TOKEN
+		if linux.epoll_ctl(epfd, .ADD, wakeup_fd, &w_ev) != .NONE {
+			fmt.eprintln("[odnetlib:linux] Failed to register eventfd on epoll for worker", i)
+			linux.close(wakeup_fd)
+			linux.close(listen_fd)
+			linux.close(epfd)
+			continue
+		}
+
 		worker := Linux_Worker{
 			id        = i,
 			epfd      = epfd,
 			listen_fd = listen_fd,
+			wakeup_fd = wakeup_fd,
 			engine    = engine,
 			running   = true,
 		}
 		append(&engine.worker_states, worker)
 	}
 
+	if len(engine.worker_states) == 0 {
+		fmt.eprintln("[odnetlib:linux] Failed to bind any worker listeners; aborting startup")
+		lin_destroy_engine(server, engine)
+		return
+	}
+
 	sync.atomic_store(&server.running, true)
+	sync.atomic_store(&server.platform_data, rawptr(engine))
 	for i in 0..<len(engine.worker_states) {
 		t := thread.create_and_start_with_data(&engine.worker_states[i], lin_worker_reactor_proc)
 		append(&engine.workers, t)
@@ -442,22 +533,23 @@ start_linux_server :: proc(server: ^Server) {
 	for t in engine.workers {
 		thread.join(t)
 	}
+
+	lin_destroy_engine(server, engine)
 }
 
 stop_linux_server :: proc(server: ^Server) {
-	if server == nil || server.platform_data == nil do return
-	engine := cast(^Linux_Engine)server.platform_data
+	if server == nil do return
+	engine := cast(^Linux_Engine)sync.atomic_load(&server.platform_data)
+	if engine == nil do return
 
 	for i in 0..<len(engine.worker_states) {
 		w := &engine.worker_states[i]
 		sync.atomic_store(&w.running, false)
-		if w.listen_fd >= 0 {
-			linux.close(w.listen_fd)
-			w.listen_fd = -1
-		}
-		if w.epfd >= 0 {
-			linux.close(w.epfd)
-			w.epfd = -1
+		wfd := sync.atomic_load(&w.wakeup_fd)
+		if wfd >= 0 {
+			val: u64 = 1
+			val_bytes := (^[8]u8)(&val)
+			_, _ = linux.write(wfd, val_bytes[:])
 		}
 	}
 }
