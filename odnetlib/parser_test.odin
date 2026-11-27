@@ -171,3 +171,119 @@ test_parse_connection_header_tokens :: proc(t: ^testing.T) {
 	testing.expect_value(t, c3, len(raw3))
 	testing.expect_value(t, req3.keep_alive, true)
 }
+
+@(test)
+test_parse_content_length_valid_body :: proc(t: ^testing.T) {
+	// Non-empty body with Content-Length
+	raw1 := "POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 11\r\n\r\nhello world"
+	req1: Request
+	c1, s1 := parse_request(transmute([]u8)raw1, &req1)
+	testing.expect_value(t, s1, Parse_Status.Complete)
+	testing.expect_value(t, c1, len(raw1))
+	testing.expect_value(t, req1.content_length, 11)
+	testing.expect_value(t, string(req1.body), "hello world")
+
+	// Zero Content-Length (case-insensitive header name)
+	raw2 := "POST /empty HTTP/1.1\r\nHost: example.com\r\ncontent-length: 0\r\n\r\n"
+	req2: Request
+	c2, s2 := parse_request(transmute([]u8)raw2, &req2)
+	testing.expect_value(t, s2, Parse_Status.Complete)
+	testing.expect_value(t, c2, len(raw2))
+	testing.expect_value(t, req2.content_length, 0)
+	testing.expect_value(t, len(req2.body), 0)
+}
+
+@(test)
+test_parse_content_length_incomplete_body :: proc(t: ^testing.T) {
+	cases := []string{
+		"POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n",
+		"POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 10\r\n\r\nhello",
+	}
+
+	for raw in cases {
+		req: Request
+		consumed, status := parse_request(transmute([]u8)raw, &req)
+		testing.expect_value(t, status, Parse_Status.Incomplete)
+		testing.expect_value(t, consumed, 0)
+	}
+}
+
+@(test)
+test_parse_content_length_pipelined_trailing_bytes :: proc(t: ^testing.T) {
+	first := "POST /a HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello"
+	second := "GET /b HTTP/1.1\r\nHost: example.com\r\n\r\n"
+	raw := strings.concatenate({first, second})
+	defer delete(raw)
+
+	req1: Request
+	c1, s1 := parse_request(transmute([]u8)raw, &req1)
+	testing.expect_value(t, s1, Parse_Status.Complete)
+	testing.expect_value(t, c1, len(first))
+	testing.expect(t, c1 < len(raw), "consumed should be less than total pipelined buffer length")
+	testing.expect_value(t, req1.content_length, 5)
+	testing.expect_value(t, string(req1.body), "hello")
+
+	// Remaining bytes parse as the second pipelined request
+	req2: Request
+	c2, s2 := parse_request(transmute([]u8)raw[c1:], &req2)
+	testing.expect_value(t, s2, Parse_Status.Complete)
+	testing.expect_value(t, c2, len(second))
+	testing.expect_value(t, req2.path, "/b")
+}
+
+@(test)
+test_parse_rejects_duplicate_content_length :: proc(t: ^testing.T) {
+	cases := []string{
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello",
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\ncontent-length: 0\r\n\r\n",
+	}
+
+	for raw in cases {
+		req: Request
+		consumed, status := parse_request(transmute([]u8)raw, &req)
+		testing.expect_value(t, status, Parse_Status.Error)
+		testing.expect_value(t, consumed, 0)
+	}
+}
+
+@(test)
+test_parse_rejects_invalid_content_length :: proc(t: ^testing.T) {
+	b := strings.builder_make()
+	defer strings.builder_destroy(&b)
+	fmt.sbprintf(&b, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n", max(int))
+	max_int_cl := strings.to_string(b)
+
+	cases := []string{
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: \r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: abc\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5a\r\n\r\n12345",
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: +5\r\n\r\n12345",
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: -1\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 999999999999999999999999999999\r\n\r\n",
+		max_int_cl,
+	}
+
+	for raw in cases {
+		req: Request
+		consumed, status := parse_request(transmute([]u8)raw, &req)
+		testing.expect_value(t, status, Parse_Status.Error)
+		testing.expect_value(t, consumed, 0)
+	}
+}
+
+@(test)
+test_parse_rejects_transfer_encoding :: proc(t: ^testing.T) {
+	cases := []string{
+		"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: example.com\r\ntransfer-encoding: gzip\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello",
+	}
+
+	for raw in cases {
+		req: Request
+		consumed, status := parse_request(transmute([]u8)raw, &req)
+		testing.expect_value(t, status, Parse_Status.Error)
+		testing.expect_value(t, consumed, 0)
+	}
+}
