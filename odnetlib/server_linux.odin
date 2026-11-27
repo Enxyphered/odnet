@@ -12,12 +12,13 @@ WAKEUP_TOKEN      :: u64(0xFFFF_FFFF_FFFF_FFFE)
 INVALID_SOCKET_FD :: ~uintptr(0)
 
 Linux_Worker :: struct {
-	id:        int,
-	epfd:      linux.Fd,
-	listen_fd: linux.Fd,
-	wakeup_fd: linux.Fd,
-	engine:    ^Linux_Engine,
-	running:   bool,
+	id:           int,
+	epfd:         linux.Fd,
+	listen_fd:    linux.Fd,
+	wakeup_fd:    linux.Fd,
+	wakeup_mutex: sync.Mutex,
+	engine:       ^Linux_Engine,
+	running:      bool,
 }
 
 Linux_Engine :: struct {
@@ -27,6 +28,7 @@ Linux_Engine :: struct {
 	free_slots:    [dynamic]int,
 	workers:       [dynamic]^thread.Thread,
 	worker_states: [dynamic]Linux_Worker,
+	stop_finished: bool,
 }
 
 lin_set_socket_options :: proc(fd: linux.Fd) -> bool {
@@ -236,10 +238,12 @@ lin_worker_reactor_proc :: proc(data: rawptr) {
 			linux.close(worker.epfd)
 			worker.epfd = -1
 		}
+		sync.lock(&worker.wakeup_mutex)
 		wfd := sync.atomic_exchange(&worker.wakeup_fd, linux.Fd(-1))
 		if wfd >= 0 {
 			linux.close(wfd)
 		}
+		sync.unlock(&worker.wakeup_mutex)
 		free_all(context.temp_allocator)
 	}
 
@@ -409,6 +413,15 @@ lin_worker_reactor_proc :: proc(data: rawptr) {
 lin_destroy_engine :: proc(server: ^Server, engine: ^Linux_Engine) {
 	if engine == nil do return
 
+	if server != nil {
+		sync.atomic_store(&server.running, false)
+		if sync.atomic_exchange(&server.platform_data, rawptr(nil)) == nil {
+			for !sync.atomic_load(&engine.stop_finished) {
+				thread.yield()
+			}
+		}
+	}
+
 	for t in engine.workers {
 		thread.destroy(t)
 	}
@@ -427,16 +440,13 @@ lin_destroy_engine :: proc(server: ^Server, engine: ^Linux_Engine) {
 	delete(engine.workers)
 	delete(engine.worker_states)
 
-	if server != nil {
-		sync.atomic_store(&server.platform_data, rawptr(nil))
-		sync.atomic_store(&server.running, false)
-	}
 	free(engine)
 }
 
 start_linux_server :: proc(server: ^Server) {
 	engine := new(Linux_Engine)
 	engine.server = server
+	engine.stop_finished = true
 
 	engine.pool = connection_pool_create(
 		server.config.max_connections,
@@ -521,12 +531,12 @@ start_linux_server :: proc(server: ^Server) {
 		return
 	}
 
+	sync.atomic_store(&engine.stop_finished, false)
 	sync.atomic_store(&server.platform_data, rawptr(engine))
 	sync.atomic_store(&server.running, true)
 	_, ok := sync.atomic_compare_exchange_strong(&server.state, Server_State.Starting, Server_State.Running)
 	if !ok {
 		sync.atomic_store(&server.running, false)
-		sync.atomic_store(&server.platform_data, rawptr(nil))
 		lin_destroy_engine(server, engine)
 		return
 	}
@@ -546,17 +556,20 @@ start_linux_server :: proc(server: ^Server) {
 
 stop_linux_server :: proc(server: ^Server) {
 	if server == nil do return
-	engine := cast(^Linux_Engine)sync.atomic_load(&server.platform_data)
+	engine := cast(^Linux_Engine)sync.atomic_exchange(&server.platform_data, rawptr(nil))
 	if engine == nil do return
+	defer sync.atomic_store(&engine.stop_finished, true)
 
 	for i in 0..<len(engine.worker_states) {
 		w := &engine.worker_states[i]
 		sync.atomic_store(&w.running, false)
+		sync.lock(&w.wakeup_mutex)
 		wfd := sync.atomic_load(&w.wakeup_fd)
 		if wfd >= 0 {
 			val: u64 = 1
 			val_bytes := (^[8]u8)(&val)
 			_, _ = linux.write(wfd, val_bytes[:])
 		}
+		sync.unlock(&w.wakeup_mutex)
 	}
 }
