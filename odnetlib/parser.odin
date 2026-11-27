@@ -28,7 +28,9 @@ fast_parse_int :: proc(s: string) -> (int, bool) {
 	for i in 0..<len(s) {
 		c := s[i]
 		if c < '0' || c > '9' do return 0, false
-		val = val * 10 + int(c - '0')
+		digit := int(c - '0')
+		if val > (max(int) - digit) / 10 do return 0, false
+		val = val * 10 + digit
 	}
 	return val, true
 }
@@ -38,7 +40,7 @@ parse_request :: proc(buf: []u8, req: ^Request) -> (bytes_consumed: int, status:
 	n := len(buf)
 	if n < 4 do return 0, .Incomplete
 
-	// 1. Locate the end of HTTP headers: "\r\n\r\n" or "\n\n"
+	// 1. Locate the end of HTTP headers: "\r\n\r\n"
 	header_end := -1
 	header_end_len := 0
 
@@ -49,9 +51,7 @@ parse_request :: proc(buf: []u8, req: ^Request) -> (bytes_consumed: int, status:
 			break
 		}
 		if buf[i] == '\n' && buf[i+1] == '\n' {
-			header_end = i
-			header_end_len = 2
-			break
+			return 0, .Error
 		}
 	}
 
@@ -59,33 +59,36 @@ parse_request :: proc(buf: []u8, req: ^Request) -> (bytes_consumed: int, status:
 		if n > 8192 do return 0, .Error
 		return 0, .Incomplete
 	}
+	if header_end > 8192 do return 0, .Error
 
 	// 2. Parse Request-Line: METHOD SP URI SP HTTP/VERSION CRLF
 	cursor := 0
 
-	// Skip leading empty lines if any (RFC 9112 section 2.2)
-	for cursor < header_end && (buf[cursor] == '\r' || buf[cursor] == '\n') {
-		cursor += 1
+	// Skip leading empty CRLF lines if any (RFC 9112 section 2.2)
+	for cursor + 1 < header_end && buf[cursor] == '\r' && buf[cursor+1] == '\n' {
+		cursor += 2
 	}
 
 	// Parse Method
 	method_start := cursor
-	for cursor < header_end && buf[cursor] != ' ' {
+	for cursor < header_end && buf[cursor] != ' ' && buf[cursor] != '\r' && buf[cursor] != '\n' {
 		cursor += 1
 	}
-	if cursor >= header_end do return 0, .Error
+	if cursor >= header_end || buf[cursor] != ' ' do return 0, .Error
 	raw_method := string(buf[method_start:cursor])
+	if len(raw_method) == 0 do return 0, .Error
 	req.raw_method = raw_method
 	req.method = method_from_string(raw_method)
 	cursor += 1 // Skip space
 
 	// Parse URI
 	uri_start := cursor
-	for cursor < header_end && buf[cursor] != ' ' {
+	for cursor < header_end && buf[cursor] != ' ' && buf[cursor] != '\r' && buf[cursor] != '\n' {
 		cursor += 1
 	}
-	if cursor >= header_end do return 0, .Error
+	if cursor >= header_end || buf[cursor] != ' ' do return 0, .Error
 	raw_uri := string(buf[uri_start:cursor])
+	if len(raw_uri) == 0 do return 0, .Error
 	req.uri = raw_uri
 	cursor += 1 // Skip space
 
@@ -105,36 +108,41 @@ parse_request :: proc(buf: []u8, req: ^Request) -> (bytes_consumed: int, status:
 		cursor += 1
 	}
 	version_str := string(buf[version_start:cursor])
-	if strings.has_prefix(version_str, "HTTP/1.1") {
+	if version_str == "HTTP/1.1" {
 		req.version_minor = 1
 		req.keep_alive = true // Default keep-alive in HTTP/1.1
-	} else if strings.has_prefix(version_str, "HTTP/1.0") {
+	} else if version_str == "HTTP/1.0" {
 		req.version_minor = 0
 		req.keep_alive = false
 	} else {
-		req.version_minor = 1
-		req.keep_alive = true
+		return 0, .Error
 	}
 
-	// Skip past CRLF after Request-Line
-	if cursor < header_end && buf[cursor] == '\r' do cursor += 1
-	if cursor < header_end && buf[cursor] == '\n' do cursor += 1
+	// Require strict CRLF after Request-Line when headers follow
+	if cursor < header_end {
+		if cursor + 1 >= header_end || buf[cursor] != '\r' || buf[cursor+1] != '\n' {
+			return 0, .Error
+		}
+		cursor += 2
+	}
 
 	// 3. Parse Headers
 	req.num_headers = 0
 	req.num_params = 0
 	req.content_length = 0
+	has_content_length := false
 
 	for cursor < header_end {
 		h_name_start := cursor
 		for cursor < header_end && buf[cursor] != ':' && buf[cursor] != '\r' && buf[cursor] != '\n' {
 			cursor += 1
 		}
-		if cursor >= header_end || buf[cursor] != ':' do break
+		if cursor >= header_end || buf[cursor] != ':' do return 0, .Error
 		h_name := string(buf[h_name_start:cursor])
+		if len(h_name) == 0 do return 0, .Error
 		cursor += 1 // Skip ':'
 
-		// Skip optional linear whitespace
+		// Skip optional linear whitespace (OWS)
 		for cursor < header_end && (buf[cursor] == ' ' || buf[cursor] == '\t') {
 			cursor += 1
 		}
@@ -143,21 +151,33 @@ parse_request :: proc(buf: []u8, req: ^Request) -> (bytes_consumed: int, status:
 		for cursor < header_end && buf[cursor] != '\r' && buf[cursor] != '\n' {
 			cursor += 1
 		}
-		h_val := string(buf[h_val_start:cursor])
+		h_val_end := cursor
+		for h_val_end > h_val_start && (buf[h_val_end-1] == ' ' || buf[h_val_end-1] == '\t') {
+			h_val_end -= 1
+		}
+		h_val := string(buf[h_val_start:h_val_end])
 
-		// Skip trailing CRLF
-		if cursor < header_end && buf[cursor] == '\r' do cursor += 1
-		if cursor < header_end && buf[cursor] == '\n' do cursor += 1
+		// Require strict CRLF after header line when more headers follow
+		if cursor < header_end {
+			if cursor + 1 >= header_end || buf[cursor] != '\r' || buf[cursor+1] != '\n' {
+				return 0, .Error
+			}
+			cursor += 2
+		}
 
 		if req.num_headers < MAX_HEADERS {
 			req.headers[req.num_headers] = Header{name = h_name, value = h_val}
 			req.num_headers += 1
 		}
 
-		if ascii_equal_case_insensitive(h_name, "Content-Length") {
-			if cl, ok := fast_parse_int(h_val); ok {
-				req.content_length = cl
-			}
+		if ascii_equal_case_insensitive(h_name, "Transfer-Encoding") {
+			return 0, .Error
+		} else if ascii_equal_case_insensitive(h_name, "Content-Length") {
+			if has_content_length do return 0, .Error
+			cl, ok := fast_parse_int(h_val)
+			if !ok do return 0, .Error
+			req.content_length = cl
+			has_content_length = true
 		} else if ascii_equal_case_insensitive(h_name, "Connection") {
 			if ascii_equal_case_insensitive(h_val, "close") {
 				req.keep_alive = false
@@ -169,12 +189,14 @@ parse_request :: proc(buf: []u8, req: ^Request) -> (bytes_consumed: int, status:
 
 	// 4. Body framing check
 	body_start := header_end + header_end_len
-	total_expected := body_start + req.content_length
-
-	if n < total_expected {
+	if req.content_length < 0 || req.content_length > max(int) - body_start {
+		return 0, .Error
+	}
+	if req.content_length > n - body_start {
 		return 0, .Incomplete
 	}
 
-	req.body = buf[body_start : body_start + req.content_length]
+	total_expected := body_start + req.content_length
+	req.body = buf[body_start : total_expected]
 	return total_expected, .Complete
 }
