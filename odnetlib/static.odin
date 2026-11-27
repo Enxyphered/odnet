@@ -327,20 +327,21 @@ serve_cached_entry :: proc(req: ^Request, res: ^Response, entry: ^Cached_File, o
 
 // Serve a static file from memory cache or disk with full HTTP/1.1 cache headers
 serve_file :: proc(req: ^Request, res: ^Response, file_path: string, options := DEFAULT_STATIC_OPTIONS) -> bool {
-	target_path := file_path
-	if os.is_dir(file_path) {
-		if len(options.index_file) == 0 do return false
-		index_path, _ := filepath.join({file_path, options.index_file}, context.temp_allocator)
-		if !os.exists(index_path) || os.is_dir(index_path) do return false
-		target_path = index_path
-	}
-
-	norm_target := normalize_static_path(target_path)
-
 	// 1. FAST PATH: If in_memory is enabled, check in-memory cache with concurrent shared reader lock (zero disk I/O)
 	if options.in_memory {
+		norm_file := normalize_static_path(file_path)
+		norm_index := ""
+		if len(options.index_file) > 0 {
+			if index_path, join_err := filepath.join({file_path, options.index_file}, context.temp_allocator); join_err == .None {
+				norm_index = normalize_static_path(index_path)
+			}
+		}
+
 		sync.rw_mutex_shared_lock(&global_static_cache.rw_lock)
-		cached_idx := static_cache_find_slot(norm_target)
+		cached_idx := static_cache_find_slot(norm_file)
+		if (cached_idx < 0 || !global_static_cache.files[cached_idx].valid) && len(norm_index) > 0 {
+			cached_idx = static_cache_find_slot(norm_index)
+		}
 		if cached_idx >= 0 && global_static_cache.files[cached_idx].valid {
 			ok := serve_cached_entry(req, res, &global_static_cache.files[cached_idx], options)
 			sync.rw_mutex_shared_unlock(&global_static_cache.rw_lock)
@@ -350,6 +351,15 @@ serve_file :: proc(req: ^Request, res: ^Response, file_path: string, options := 
 	}
 
 	// 2. SLOW PATH: Cache miss or disk-verified mode (options.in_memory == false)
+	target_path := file_path
+	if os.is_dir(file_path) {
+		if len(options.index_file) == 0 do return false
+		index_path, join_err := filepath.join({file_path, options.index_file}, context.temp_allocator)
+		if join_err != .None || !os.exists(index_path) || os.is_dir(index_path) do return false
+		target_path = index_path
+	}
+
+	norm_target := normalize_static_path(target_path)
 	fi, stat_err := os.stat(target_path, context.temp_allocator)
 	if stat_err != nil || fi.type == .Directory {
 		return false

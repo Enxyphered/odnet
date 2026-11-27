@@ -614,3 +614,58 @@ test_static_mount_watcher_lifecycle :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.router.num_static_mounts, 0)
 	server_destroy(&s)
 }
+
+@(test)
+test_in_memory_directory_index_after_disk_removal :: proc(t: ^testing.T) {
+	sync.guard(&test_static_cache_mutex)
+	defer free_all(context.temp_allocator)
+	defer reset_static_cache()
+
+	test_dir := "test_in_mem_index_dir"
+	index_file := "test_in_mem_index_dir/index.html"
+
+	mk_err := os.make_directory(test_dir)
+	testing.expect(t, mk_err == nil, "make_directory should succeed")
+	if mk_err != nil do return
+	defer {
+		_ = os.remove(index_file)
+		_ = os.remove(test_dir)
+	}
+
+	write_err := os.write_entire_file(index_file, transmute([]u8)string("<h1>In-Memory Index</h1>"))
+	testing.expect(t, write_err == nil, "write_entire_file for index.html should succeed")
+	if write_err != nil do return
+
+	ok_preload := static_cache_preload_file(index_file)
+	testing.expect(t, ok_preload, "static_cache_preload_file should succeed")
+
+	// Remove both index.html and its parent directory from disk
+	testing.expect(t, os.remove(index_file) == nil, "os.remove(index_file) should succeed")
+	testing.expect(t, os.remove(test_dir) == nil, "os.remove(test_dir) should succeed")
+
+	opts := DEFAULT_STATIC_OPTIONS
+	opts.in_memory = true
+
+	// Directory path without trailing slash resolves preloaded index.html from RAM
+	req := Request{method = .GET, path = "/"}
+	res: Response
+	ok := serve_file(&req, &res, test_dir, opts)
+	testing.expect(t, ok, "serve_file should serve preloaded index.html from RAM after directory removal")
+	testing.expect_value(t, res.status, Status_Code.OK)
+	testing.expect_value(t, string(res.body), "<h1>In-Memory Index</h1>")
+	testing.expect_value(t, res.content_type, "text/html; charset=utf-8")
+
+	// Directory path with trailing slash also resolves preloaded index.html from RAM
+	res_slash: Response
+	ok_slash := serve_file(&req, &res_slash, "test_in_mem_index_dir/", opts)
+	testing.expect(t, ok_slash, "serve_file with trailing slash should serve preloaded index.html from RAM")
+	testing.expect_value(t, res_slash.status, Status_Code.OK)
+	testing.expect_value(t, string(res_slash.body), "<h1>In-Memory Index</h1>")
+
+	// Empty index_file disables directory index resolution in in_memory mode as well
+	opts_no_index := opts
+	opts_no_index.index_file = ""
+	res_no_index: Response
+	ok_no_index := serve_file(&req, &res_no_index, test_dir, opts_no_index)
+	testing.expect(t, !ok_no_index, "serve_file should return false when index_file is empty")
+}
