@@ -43,6 +43,13 @@ Overlapped_Context :: struct {
 	accept_buf:  [128]u8,
 }
 
+Win_Lifecycle_State :: enum u32 {
+	Starting,
+	Running,
+	Stopping,
+	Stopped,
+}
+
 Windows_Engine :: struct {
 	server:          ^Server,
 	iocp:            win.HANDLE,
@@ -54,6 +61,8 @@ Windows_Engine :: struct {
 	write_contexts:  []Overlapped_Context,
 	accept_contexts: [NUM_PREPOST_ACCEPTS]Overlapped_Context,
 	workers:         [dynamic]^thread.Thread,
+	lock:            sync.Mutex,
+	lifecycle:       Win_Lifecycle_State,
 }
 
 context_reset :: proc(ctx: ^Overlapped_Context, op: Op_Type, sock: win.SOCKET, conn_id: int) {
@@ -72,6 +81,13 @@ win_init_winsock :: proc() -> bool {
 win_set_socket_options :: proc(s: win.SOCKET) -> bool {
 	nodelay: win.c_int = 1
 	if win.setsockopt(s, win.IPPROTO_TCP, win.TCP_NODELAY, cast(^win.c_char)&nodelay, size_of(nodelay)) != 0 {
+		return false
+	}
+	return true
+}
+
+win_set_listen_socket_options :: proc(s: win.SOCKET) -> bool {
+	if !win_set_socket_options(s) {
 		return false
 	}
 	reuse: win.c_int = 1
@@ -324,7 +340,7 @@ win_worker_loop :: proc(data: rawptr) {
 			ctx := cast(^Overlapped_Context)entry.lpOverlapped
 			bytes := int(entry.dwNumberOfBytesTransferred)
 
-			if bytes == 0 && ctx.op != .Accept {
+			if (bytes == 0 || entry.Internal != 0) && ctx.op != .Accept {
 				if ctx.conn_id >= 0 && ctx.conn_id < len(engine.pool.connections) {
 					conn := &engine.pool.connections[ctx.conn_id]
 					win_release_connection(engine, conn)
@@ -335,9 +351,15 @@ win_worker_loop :: proc(data: rawptr) {
 			switch ctx.op {
 			case .Accept:
 				client_sock := ctx.socket
-				if !sync.atomic_load(&engine.server.running) {
+				ctx.socket = win.INVALID_SOCKET
+				ctx.op = .None
+
+				if !sync.atomic_load(&engine.server.running) || entry.Internal != 0 {
 					if client_sock != 0 && client_sock != win.INVALID_SOCKET {
 						win.closesocket(client_sock)
+					}
+					if sync.atomic_load(&engine.server.running) && !win_post_accept(engine, ctx) {
+						fmt.eprintln("[odnetlib:win] Failed to re-post AcceptEx")
 					}
 					continue
 				}
@@ -404,7 +426,76 @@ win_worker_loop :: proc(data: rawptr) {
 	}
 }
 
+win_cleanup_engine :: proc(engine: ^Windows_Engine) {
+	if engine == nil do return
+
+	if engine.listen_socket != 0 && engine.listen_socket != win.INVALID_SOCKET {
+		win.closesocket(engine.listen_socket)
+		engine.listen_socket = win.INVALID_SOCKET
+	}
+
+	if engine.iocp != nil && engine.iocp != win.INVALID_HANDLE_VALUE {
+		win.CloseHandle(engine.iocp)
+		engine.iocp = nil
+	}
+
+	for i in 0..<NUM_PREPOST_ACCEPTS {
+		sock := engine.accept_contexts[i].socket
+		if sock != 0 && sock != win.INVALID_SOCKET {
+			win.closesocket(sock)
+			engine.accept_contexts[i].socket = win.INVALID_SOCKET
+		}
+		engine.accept_contexts[i].op = .None
+	}
+
+	for i in 0..<len(engine.pool.connections) {
+		conn := &engine.pool.connections[i]
+		if conn.socket != 0 && win.SOCKET(conn.socket) != win.INVALID_SOCKET {
+			win.closesocket(win.SOCKET(conn.socket))
+			conn.socket = 0
+		}
+	}
+
+	connection_pool_destroy(&engine.pool)
+
+	if engine.slist_entries != nil {
+		delete(engine.slist_entries)
+		engine.slist_entries = nil
+	}
+	if engine.read_contexts != nil {
+		delete(engine.read_contexts)
+		engine.read_contexts = nil
+	}
+	if engine.write_contexts != nil {
+		delete(engine.write_contexts)
+		engine.write_contexts = nil
+	}
+	if engine.workers != nil {
+		for t in engine.workers {
+			if t != nil {
+				thread.destroy(t)
+			}
+		}
+		delete(engine.workers)
+		engine.workers = nil
+	}
+
+	free(engine)
+	win.WSACleanup()
+}
+
+win_detach_and_cleanup :: proc(server: ^Server, engine: ^Windows_Engine) {
+	sync.lock(&engine.lock)
+	sync.atomic_store(&server.running, false)
+	sync.atomic_store(&server.platform_data, nil)
+	sync.atomic_store(&engine.lifecycle, Win_Lifecycle_State.Stopped)
+	sync.unlock(&engine.lock)
+	win_cleanup_engine(engine)
+}
+
 start_windows_server :: proc(server: ^Server) {
+	if server == nil do return
+
 	if !win_init_winsock() {
 		fmt.eprintln("[odnetlib:win] Failed to initialize Winsock")
 		return
@@ -412,11 +503,14 @@ start_windows_server :: proc(server: ^Server) {
 
 	engine := new(Windows_Engine)
 	engine.server = server
-	server.platform_data = engine
+	engine.listen_socket = win.INVALID_SOCKET
+	sync.atomic_store(&engine.lifecycle, Win_Lifecycle_State.Starting)
+	sync.atomic_store(&server.platform_data, rawptr(engine))
 
 	engine.iocp = win.CreateIoCompletionPort(win.INVALID_HANDLE_VALUE, nil, 0, 0)
 	if engine.iocp == nil {
 		fmt.eprintln("[odnetlib:win] Failed to create IOCP")
+		win_detach_and_cleanup(server, engine)
 		return
 	}
 
@@ -424,12 +518,22 @@ start_windows_server :: proc(server: ^Server) {
 	listen_sock := win_create_overlapped_socket()
 	if listen_sock == win.INVALID_SOCKET {
 		fmt.eprintln("[odnetlib:win] Failed to create listen socket")
+		win_detach_and_cleanup(server, engine)
+		return
+	}
+
+	sync.lock(&engine.lock)
+	if sync.atomic_load(&engine.lifecycle) == .Stopping {
+		sync.unlock(&engine.lock)
+		win.closesocket(listen_sock)
+		win_detach_and_cleanup(server, engine)
 		return
 	}
 	engine.listen_socket = listen_sock
+	sync.unlock(&engine.lock)
 
-	if !win_set_socket_options(listen_sock) {
-		win.closesocket(listen_sock)
+	if !win_set_listen_socket_options(listen_sock) {
+		win_detach_and_cleanup(server, engine)
 		return
 	}
 
@@ -440,19 +544,19 @@ start_windows_server :: proc(server: ^Server) {
 
 	if win.bind(listen_sock, cast(^win.SOCKADDR_STORAGE_LH)&addr, size_of(addr)) != 0 {
 		fmt.eprintln("[odnetlib:win] Failed to bind to port", server.config.port)
-		win.closesocket(listen_sock)
+		win_detach_and_cleanup(server, engine)
 		return
 	}
 
 	if win.listen(listen_sock, win.c_int(server.config.backlog)) != 0 {
 		fmt.eprintln("[odnetlib:win] Failed to listen on socket")
-		win.closesocket(listen_sock)
+		win_detach_and_cleanup(server, engine)
 		return
 	}
 
 	if win.CreateIoCompletionPort(win.HANDLE(listen_sock), engine.iocp, 0, 0) == nil {
 		fmt.eprintln("[odnetlib:win] Failed to bind listen socket to IOCP")
-		win.closesocket(listen_sock)
+		win_detach_and_cleanup(server, engine)
 		return
 	}
 
@@ -491,29 +595,53 @@ start_windows_server :: proc(server: ^Server) {
 	}
 	if posted_accepts == 0 {
 		fmt.eprintln("[odnetlib:win] Failed to pre-post any AcceptEx sockets")
-		win.closesocket(listen_sock)
-		engine.listen_socket = win.INVALID_SOCKET
+		win_detach_and_cleanup(server, engine)
 		return
 	}
 	fmt.printf("[odnetlib:win] Pre-posted %d AcceptEx sockets in kernel queue\n", posted_accepts)
 
+	sync.lock(&engine.lock)
+	if sync.atomic_load(&engine.lifecycle) == .Stopping {
+		sync.unlock(&engine.lock)
+		win_detach_and_cleanup(server, engine)
+		return
+	}
 	sync.atomic_store(&server.running, true)
+	sync.atomic_store(&engine.lifecycle, Win_Lifecycle_State.Running)
 	engine.workers = make([dynamic]^thread.Thread, 0, num_workers)
 	for i in 0..<num_workers {
 		t := thread.create_and_start_with_data(engine, win_worker_loop)
-		append(&engine.workers, t)
+		if t != nil {
+			append(&engine.workers, t)
+		}
 	}
+	sync.unlock(&engine.lock)
 
 	fmt.printf("[odnetlib:win] Server running at http://127.0.0.1:%d/\n", server.config.port)
 
 	for t in engine.workers {
-		thread.join(t)
+		if t != nil {
+			thread.join(t)
+		}
 	}
+
+	win_detach_and_cleanup(server, engine)
 }
 
 stop_windows_server :: proc(server: ^Server) {
-	if server == nil || server.platform_data == nil do return
-	engine := cast(^Windows_Engine)server.platform_data
+	if server == nil do return
+	engine := cast(^Windows_Engine)sync.atomic_load(&server.platform_data)
+	if engine == nil do return
+
+	sync.lock(&engine.lock)
+	defer sync.unlock(&engine.lock)
+
+	prev := sync.atomic_load(&engine.lifecycle)
+	if prev == .Stopping || prev == .Stopped {
+		return
+	}
+	sync.atomic_store(&engine.lifecycle, Win_Lifecycle_State.Stopping)
+	sync.atomic_store(&server.running, false)
 
 	if engine.listen_socket != 0 && engine.listen_socket != win.INVALID_SOCKET {
 		win.closesocket(engine.listen_socket)
