@@ -27,6 +27,7 @@ foreign kernel32 {
 SO_UPDATE_ACCEPT_CONTEXT :: 0x700B
 NUM_PREPOST_ACCEPTS      :: 128
 MAX_GQCS_ENTRIES         :: 64
+GQCS_WAIT_TIMEOUT_MS     :: 100
 
 Op_Type :: enum u8 {
 	None,
@@ -420,7 +421,7 @@ win_worker_loop :: proc(data: rawptr) {
 			&entries[0],
 			win.c_ulong(len(entries)),
 			&num_removed,
-			win.INFINITE,
+			GQCS_WAIT_TIMEOUT_MS,
 			false,
 		)
 
@@ -433,7 +434,19 @@ win_worker_loop :: proc(data: rawptr) {
 
 		for i in 0..<int(num_removed) {
 			entry := &entries[i]
-			if entry.lpOverlapped == nil do continue
+			if entry.lpOverlapped == nil {
+				if !sync.atomic_load(&engine.server.running) {
+					// Re-post any extra shutdown wakeup packets consumed in this batch
+					// so other workers waiting in GetQueuedCompletionStatusEx wake immediately.
+					for j in i + 1 ..< int(num_removed) {
+						if entries[j].lpOverlapped == nil {
+							win.PostQueuedCompletionStatus(engine.iocp, 0, 0, nil)
+						}
+					}
+					break
+				}
+				continue
+			}
 
 			ctx := cast(^Overlapped_Context)entry.lpOverlapped
 			bytes := int(entry.dwNumberOfBytesTransferred)
