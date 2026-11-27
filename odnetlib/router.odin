@@ -46,66 +46,80 @@ router_init :: proc(r: ^Router) {
 	r.not_found = default_not_found
 }
 
-// Parses route pattern segments at registration time (e.g. "/books/{shortId}/delete")
-compile_segments :: proc(pattern: string, route: ^Route) {
+// Parses route pattern segments at registration time (e.g. "/books/{shortId}/delete").
+// Returns false if the pattern has empty param names, non-terminal wildcards, or exceeds MAX_SEGMENTS.
+compile_segments :: proc(pattern: string, route: ^Route) -> bool {
 	route.is_static = true
 	route.num_segments = 0
 
-	s := pattern
-	// Strip leading slash
-	if len(s) > 0 && s[0] == '/' do s = s[1:]
-	// Strip trailing slash
-	if len(s) > 0 && s[len(s)-1] == '/' do s = s[:len(s)-1]
-
+	s := strings.trim(pattern, "/")
 	if len(s) == 0 {
-		return
+		return true
 	}
 
+	saw_wildcard := false
 	start := 0
 	for i := 0; i <= len(s); i += 1 {
 		if i == len(s) || s[i] == '/' {
 			part := s[start:i]
 			start = i + 1
 
-			if len(part) > 0 && route.num_segments < MAX_SEGMENTS {
-				seg := &route.segments[route.num_segments]
-				if part[0] == '{' && part[len(part)-1] == '}' {
-					seg.kind = .Param
-					seg.name = part[1 : len(part)-1]
-					route.is_static = false
-				} else if part[0] == ':' {
-					seg.kind = .Param
-					seg.name = part[1:]
-					route.is_static = false
-				} else if part == "*" {
-					seg.kind = .Wildcard
-					seg.name = "*"
-					route.is_static = false
-				} else {
-					seg.kind = .Static
-					seg.name = part
-				}
-				route.num_segments += 1
+			if len(part) == 0 do continue
+			if saw_wildcard do return false
+			if route.num_segments >= MAX_SEGMENTS do return false
+
+			seg := &route.segments[route.num_segments]
+			if part[0] == '{' && part[len(part)-1] == '}' {
+				name := part[1 : len(part)-1]
+				if len(name) == 0 do return false
+				seg.kind = .Param
+				seg.name = name
+				route.is_static = false
+			} else if part[0] == ':' {
+				name := part[1:]
+				if len(name) == 0 do return false
+				seg.kind = .Param
+				seg.name = name
+				route.is_static = false
+			} else if part == "*" {
+				seg.kind = .Wildcard
+				seg.name = "*"
+				route.is_static = false
+				saw_wildcard = true
+			} else {
+				seg.kind = .Static
+				seg.name = part
 			}
+			route.num_segments += 1
 		}
 	}
+	return true
 }
 
-// Checks whether two routes have conflicting structures
+// Checks whether route `a` (existing) conflicts with or shadows route `b` (candidate)
 routes_conflict :: proc(a: ^Route, b: ^Route) -> bool {
 	if a.method != b.method do return false
-	if a.num_segments != b.num_segments do return false
 
-	for i in 0..<a.num_segments {
+	min_segs := min(a.num_segments, b.num_segments)
+	for i in 0..<min_segs {
 		seg_a := &a.segments[i]
 		seg_b := &b.segments[i]
+
+		if seg_a.kind == .Wildcard {
+			if seg_b.kind == .Wildcard {
+				return true
+			}
+			// Existing wildcard shadows any non-static route sharing the same prefix
+			if !b.is_static {
+				return true
+			}
+			return false
+		}
 
 		if seg_a.kind == .Static && seg_b.kind == .Static {
 			if seg_a.name != seg_b.name do return false
 		} else if seg_a.kind == .Param && seg_b.kind == .Param {
 			// Both occupy the same dynamic parameter slot (e.g. {shortId} and {bookId})
-			continue
-		} else if seg_a.kind == .Wildcard && seg_b.kind == .Wildcard {
 			continue
 		} else {
 			// Different segment kinds (e.g. one is static override, one is dynamic param)
@@ -113,7 +127,7 @@ routes_conflict :: proc(a: ^Route, b: ^Route) -> bool {
 			return false
 		}
 	}
-	return true
+	return a.num_segments == b.num_segments
 }
 
 // Checks if a candidate route would collide with any already registered route.
@@ -122,7 +136,9 @@ router_check_collision :: proc(r: ^Router, method: Method, pattern: string) -> (
 	temp_route: Route
 	temp_route.method = method
 	temp_route.pattern = pattern
-	compile_segments(pattern, &temp_route)
+	if !compile_segments(pattern, &temp_route) {
+		return "", false
+	}
 
 	for i in 0..<r.num_routes {
 		existing := &r.routes[i]
@@ -139,34 +155,65 @@ router_add :: proc(r: ^Router, method: Method, pattern: string, handler: Handler
 		return false
 	}
 
-	// Check for route collisions
-	conflicting, has_conflict := router_check_collision(r, method, pattern)
-	if has_conflict {
-		fmt.eprintln("\n================================================================================")
-		fmt.eprintln("[odnetlib] FATAL ROUTE COLLISION DETECTED AT STARTUP!")
-		fmt.eprintf("  Attempted to register : %s %s\n", method_to_string(method), pattern)
-		fmt.eprintf("  Collides with route   : %s %s\n", method_to_string(method), conflicting)
-		fmt.eprintln("  Explanation           : Both routes share the exact same segment structure.")
-		fmt.eprintln("================================================================================\n")
-		panic("Route collision detected during registration")
-	}
-
 	temp_route: Route
 	temp_route.method = method
 	temp_route.pattern = pattern
 	temp_route.handler = handler
-	compile_segments(pattern, &temp_route)
+	if !compile_segments(pattern, &temp_route) {
+		fmt.eprintln("[odnetlib] ERROR: Invalid route pattern:", pattern)
+		return false
+	}
+
+	// Check for route collisions
+	for i in 0..<r.num_routes {
+		existing := &r.routes[i]
+		if routes_conflict(existing, &temp_route) {
+			fmt.eprintln("\n================================================================================")
+			fmt.eprintln("[odnetlib] FATAL ROUTE COLLISION DETECTED AT STARTUP!")
+			fmt.eprintf("  Attempted to register : %s %s\n", method_to_string(method), pattern)
+			fmt.eprintf("  Collides with route   : %s %s\n", method_to_string(method), existing.pattern)
+			fmt.eprintln("  Explanation           : Both routes share the exact same segment structure.")
+			fmt.eprintln("================================================================================\n")
+			panic("Route collision detected during registration")
+		}
+	}
 
 	r.routes[r.num_routes] = temp_route
 	r.num_routes += 1
 	return true
 }
 
+// Static route segment matcher (normalizes leading, trailing, and empty slashes)
+match_static_route :: proc(route: ^Route, path: string) -> bool {
+	s := strings.trim(path, "/")
+	if len(s) == 0 {
+		return route.num_segments == 0
+	}
+
+	seg_idx := 0
+	start := 0
+	for i := 0; i <= len(s); i += 1 {
+		if i == len(s) || s[i] == '/' {
+			part := s[start:i]
+			start = i + 1
+			if len(part) == 0 do continue
+
+			if seg_idx >= route.num_segments {
+				return false
+			}
+			if part != route.segments[seg_idx].name {
+				return false
+			}
+			seg_idx += 1
+		}
+	}
+
+	return seg_idx == route.num_segments
+}
+
 // Dynamic route segment matcher
 match_dynamic_route :: proc(route: ^Route, path: string, req: ^Request) -> bool {
-	s := path
-	if len(s) > 0 && s[0] == '/' do s = s[1:]
-	if len(s) > 0 && s[len(s)-1] == '/' do s = s[:len(s)-1]
+	s := strings.trim(path, "/")
 
 	seg_idx := 0
 	start := 0
@@ -174,12 +221,10 @@ match_dynamic_route :: proc(route: ^Route, path: string, req: ^Request) -> bool 
 
 	for i := 0; i <= len(s); i += 1 {
 		if i == len(s) || s[i] == '/' {
-			if start == i && len(s) == 0 {
-				break
-			}
 			part := s[start:i]
 			seg_start := start
 			start = i + 1
+			if len(part) == 0 do continue
 
 			if seg_idx >= route.num_segments {
 				req.num_params = num_saved_params
@@ -235,7 +280,7 @@ router_dispatch :: proc(r: ^Router, req: ^Request, res: ^Response) {
 	// Static routes
 	for i in 0..<r.num_routes {
 		route := &r.routes[i]
-		if route.is_static && route.pattern == req.path {
+		if route.is_static && match_static_route(route, req.path) {
 			if route.method == req.method {
 				route.handler(req, res)
 				return
@@ -249,6 +294,11 @@ router_dispatch :: proc(r: ^Router, req: ^Request, res: ^Response) {
 		mount := &r.static_mounts[i]
 		if req.method == .GET || req.method == .HEAD {
 			if strings.has_prefix(req.path, mount.route_prefix) {
+				if mount.route_prefix != "/" &&
+				   len(req.path) > len(mount.route_prefix) &&
+				   req.path[len(mount.route_prefix)] != '/' {
+					continue
+				}
 				rel_path := req.path[len(mount.route_prefix):]
 				clean_rel, ok := clean_relative_path(rel_path)
 				if !ok {
@@ -256,7 +306,12 @@ router_dispatch :: proc(r: ^Router, req: ^Request, res: ^Response) {
 					response_set_body_string(res, "403 Forbidden: Invalid Path\n", "text/plain; charset=utf-8")
 					return
 				}
-				full_path, _ := filepath.join({mount.fs_dir, clean_rel}, context.temp_allocator)
+				full_path, join_err := filepath.join({mount.fs_dir, clean_rel}, context.temp_allocator)
+				if join_err != .None {
+					res.status = .Internal_Server_Error
+					response_set_body_string(res, "500 Internal Server Error\n", "text/plain; charset=utf-8")
+					return
+				}
 				if serve_file(req, res, full_path, mount.options) {
 					return
 				}
