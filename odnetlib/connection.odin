@@ -38,22 +38,28 @@ connection_init :: proc(conn: ^Connection, id: int, recv_mem: []u8, send_mem: []
 	conn.state = .Free
 	conn.socket = 0
 	conn.recv_buf = recv_mem
-	conn.recv_len = 0
 	conn.send_buf = send_mem
-	conn.send_len = 0
-	conn.send_pos = 0
 	conn.scratch_buf = scratch_mem
 	bump_arena_init(&conn.arena, scratch_mem)
-	conn.keep_alive = true
-	conn.request_count = 0
-	conn.last_active_ns = 0
+	connection_reset_slot(conn)
 }
 
-connection_reset :: proc(conn: ^Connection) {
+// Resets per-request state while preserving unconsumed pipelined bytes in recv_buf/recv_len.
+connection_reset_request :: proc(conn: ^Connection) {
+	conn.send_len = 0
+	conn.send_pos = 0
+	bump_arena_reset(&conn.arena)
+}
+
+// Resets all per-connection slot state when acquiring or initializing a pool slot.
+connection_reset_slot :: proc(conn: ^Connection) {
 	conn.recv_len = 0
 	conn.send_len = 0
 	conn.send_pos = 0
 	bump_arena_reset(&conn.arena)
+	conn.keep_alive = true
+	conn.request_count = 0
+	conn.last_active_ns = 0
 }
 
 // Pre-allocated connection pool
@@ -64,6 +70,10 @@ Connection_Pool :: struct {
 }
 
 connection_pool_create :: proc(capacity: int, recv_size: int, send_size: int, scratch_size: int) -> Connection_Pool {
+	if capacity <= 0 || recv_size <= 0 || send_size <= 0 || scratch_size <= 0 {
+		return Connection_Pool{}
+	}
+
 	slot_size := recv_size + send_size + scratch_size
 	total_mem := capacity * slot_size
 	raw_buf := make([]u8, total_mem)
@@ -89,6 +99,14 @@ connection_pool_create :: proc(capacity: int, recv_size: int, send_size: int, sc
 }
 
 connection_pool_destroy :: proc(pool: ^Connection_Pool) {
-	delete(pool.raw_memory)
-	delete(pool.connections)
+	if pool == nil do return
+	if pool.raw_memory != nil {
+		delete(pool.raw_memory)
+		pool.raw_memory = nil
+	}
+	if pool.connections != nil {
+		delete(pool.connections)
+		pool.connections = nil
+	}
+	pool.capacity = 0
 }

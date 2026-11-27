@@ -1,6 +1,7 @@
 package odnetlib
 
 import "core:fmt"
+import "core:sync"
 
 Server :: struct {
 	config:        Config,
@@ -11,11 +12,11 @@ Server :: struct {
 }
 
 server_init :: proc(s: ^Server, cfg: Config = DEFAULT_CONFIG) {
-	s.config = cfg
+	s.config = config_validate(cfg)
 	router_init(&s.router)
 	s.stats = {}
 	s.platform_data = nil
-	s.running = false
+	sync.atomic_store(&s.running, false)
 }
 
 server_get :: proc(s: ^Server, pattern: string, handler: Handler_Proc) -> bool {
@@ -58,5 +59,16 @@ server_start :: proc(s: ^Server) {
 		start_linux_server(s)
 	} else {
 		fmt.eprintln("[odnetlib] Unsupported operating system")
+	}
+}
+
+// Signals the server to stop accepting and wake worker threads.
+server_stop :: proc(s: ^Server) {
+	if s == nil do return
+	sync.atomic_store(&s.running, false)
+	when ODIN_OS == .Windows {
+		stop_windows_server(s)
+	} else when ODIN_OS == .Linux {
+		stop_linux_server(s)
 	}
 }

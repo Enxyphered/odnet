@@ -111,18 +111,20 @@ win_acquire_connection :: proc(engine: ^Windows_Engine) -> ^Connection {
 	if idx < 0 || idx >= len(engine.pool.connections) do return nil
 
 	conn := &engine.pool.connections[idx]
+	connection_reset_slot(conn)
 	conn.state = .Accepted
-	connection_reset(conn)
 	return conn
 }
 
 win_release_connection :: proc(engine: ^Windows_Engine, conn: ^Connection) {
 	if conn == nil do return
-	if conn.socket != 0 {
+	prev := sync.atomic_exchange(&conn.state, Connection_State.Free)
+	if prev == .Free do return
+
+	if conn.socket != 0 && win.SOCKET(conn.socket) != win.INVALID_SOCKET {
 		win.closesocket(win.SOCKET(conn.socket))
-		conn.socket = 0
 	}
-	conn.state = .Free
+	conn.socket = 0
 	stats_dec_connection(&engine.server.stats)
 	InterlockedPushEntrySList(&engine.slist_head, &engine.slist_entries[conn.id])
 }
@@ -151,6 +153,8 @@ win_post_accept :: proc(engine: ^Windows_Engine, ctx: ^Overlapped_Context) -> bo
 		err := win.WSAGetLastError()
 		if err != win.c_int(win.ERROR_IO_PENDING) {
 			win.closesocket(client_sock)
+			ctx.socket = win.INVALID_SOCKET
+			ctx.op = .None
 			return false
 		}
 	}
@@ -158,6 +162,7 @@ win_post_accept :: proc(engine: ^Windows_Engine, ctx: ^Overlapped_Context) -> bo
 }
 
 win_post_read :: proc(engine: ^Windows_Engine, conn: ^Connection, ctx: ^Overlapped_Context) -> bool {
+	if conn.socket == 0 || win.SOCKET(conn.socket) == win.INVALID_SOCKET do return false
 	context_reset(ctx, .Read, win.SOCKET(conn.socket), conn.id)
 
 	rem := len(conn.recv_buf) - conn.recv_len
@@ -190,6 +195,7 @@ win_post_read :: proc(engine: ^Windows_Engine, conn: ^Connection, ctx: ^Overlapp
 }
 
 win_post_write :: proc(engine: ^Windows_Engine, conn: ^Connection, ctx: ^Overlapped_Context) -> bool {
+	if conn.socket == 0 || win.SOCKET(conn.socket) == win.INVALID_SOCKET do return false
 	context_reset(ctx, .Write, win.SOCKET(conn.socket), conn.id)
 
 	to_send := conn.send_len - conn.send_pos
@@ -220,12 +226,73 @@ win_post_write :: proc(engine: ^Windows_Engine, conn: ^Connection, ctx: ^Overlap
 	return true
 }
 
+win_process_recv_buffer :: proc(engine: ^Windows_Engine, conn: ^Connection) {
+	req: Request
+	consumed, status := parse_request(conn.recv_buf[:conn.recv_len], &req)
+
+	switch status {
+	case .Incomplete:
+		if !win_post_read(engine, conn, &engine.read_contexts[conn.id]) {
+			win_release_connection(engine, conn)
+		}
+
+	case .Error:
+		res: Response
+		response_init(&res)
+		res.status = .Bad_Request
+		res.keep_alive = false
+		response_set_body_string(&res, "400 Bad Request\r\n")
+
+		written, ok_ser := serialize_response(&res, conn.send_buf)
+		if !ok_ser {
+			win_release_connection(engine, conn)
+			return
+		}
+		conn.send_len = written
+		conn.send_pos = 0
+		conn.keep_alive = false
+		if !win_post_write(engine, conn, &engine.write_contexts[conn.id]) {
+			win_release_connection(engine, conn)
+		}
+
+	case .Complete:
+		stats_inc_request(&engine.server.stats)
+		conn.request_count += 1
+
+		res: Response
+		router_dispatch(&engine.server.router, &req, &res)
+		if !req.keep_alive {
+			res.keep_alive = false
+		}
+		conn.keep_alive = res.keep_alive
+
+		written, ok_ser := serialize_response(&res, conn.send_buf)
+		if !ok_ser {
+			win_release_connection(engine, conn)
+			return
+		}
+
+		conn.send_len = written
+		conn.send_pos = 0
+
+		rem := conn.recv_len - consumed
+		if rem > 0 {
+			copy(conn.recv_buf[:rem], conn.recv_buf[consumed : conn.recv_len])
+		}
+		conn.recv_len = rem
+
+		if !win_post_write(engine, conn, &engine.write_contexts[conn.id]) {
+			win_release_connection(engine, conn)
+		}
+	}
+}
+
 win_worker_loop :: proc(data: rawptr) {
 	engine := cast(^Windows_Engine)data
 	entries: [MAX_GQCS_ENTRIES]win.OVERLAPPED_ENTRY
 	num_removed: win.c_ulong = 0
 
-	for engine.server.running {
+	for sync.atomic_load(&engine.server.running) {
 		ok := win.GetQueuedCompletionStatusEx(
 			engine.iocp,
 			&entries[0],
@@ -236,8 +303,10 @@ win_worker_loop :: proc(data: rawptr) {
 		)
 
 		if !ok {
-			if !engine.server.running do break
-			continue
+			if !sync.atomic_load(&engine.server.running) do break
+			err := win.GetLastError()
+			if err == win.WAIT_TIMEOUT do continue
+			break
 		}
 
 		for i in 0..<int(num_removed) {
@@ -258,81 +327,49 @@ win_worker_loop :: proc(data: rawptr) {
 			switch ctx.op {
 			case .Accept:
 				client_sock := ctx.socket
-				win_update_accept_context(client_sock, engine.listen_socket)
-				win_set_socket_options(client_sock)
+				if !sync.atomic_load(&engine.server.running) {
+					if client_sock != 0 && client_sock != win.INVALID_SOCKET {
+						win.closesocket(client_sock)
+					}
+					continue
+				}
 
-				conn := win_acquire_connection(engine)
-				if conn == nil {
-					win.closesocket(client_sock)
+				if !win_update_accept_context(client_sock, engine.listen_socket) || !win_set_socket_options(client_sock) {
+					if client_sock != 0 && client_sock != win.INVALID_SOCKET {
+						win.closesocket(client_sock)
+					}
 				} else {
-					conn.socket = uintptr(client_sock)
-					stats_inc_connection(&engine.server.stats)
+					conn := win_acquire_connection(engine)
+					if conn == nil {
+						win.closesocket(client_sock)
+					} else {
+						conn.socket = uintptr(client_sock)
+						stats_inc_connection(&engine.server.stats)
 
-					win.CreateIoCompletionPort(win.HANDLE(client_sock), engine.iocp, win.ULONG_PTR(conn.id), 0)
-
-					if !win_post_read(engine, conn, &engine.read_contexts[conn.id]) {
-						win_release_connection(engine, conn)
+						if win.CreateIoCompletionPort(win.HANDLE(client_sock), engine.iocp, win.ULONG_PTR(conn.id), 0) == nil {
+							win_release_connection(engine, conn)
+						} else if !win_post_read(engine, conn, &engine.read_contexts[conn.id]) {
+							win_release_connection(engine, conn)
+						}
 					}
 				}
 
-				win_post_accept(engine, ctx)
+				if sync.atomic_load(&engine.server.running) && !win_post_accept(engine, ctx) {
+					fmt.eprintln("[odnetlib:win] Failed to re-post AcceptEx")
+				}
 
 			case .Read:
 				if ctx.conn_id < 0 || ctx.conn_id >= len(engine.pool.connections) do continue
 				conn := &engine.pool.connections[ctx.conn_id]
+				if conn.state == .Free do continue
 				conn.recv_len += bytes
 				stats_add_bytes_recv(&engine.server.stats, bytes)
-
-				req: Request
-				consumed, status := parse_request(conn.recv_buf[:conn.recv_len], &req)
-
-				if status == .Incomplete {
-					if !win_post_read(engine, conn, &engine.read_contexts[conn.id]) {
-						win_release_connection(engine, conn)
-					}
-				} else if status == .Error {
-					res: Response
-					response_init(&res)
-					res.status = .Bad_Request
-					res.keep_alive = false
-					response_set_body_string(&res, "400 Bad Request\r\n")
-
-					written, _ := serialize_response(&res, conn.send_buf)
-					conn.send_len = written
-					conn.send_pos = 0
-					conn.keep_alive = false
-					win_post_write(engine, conn, &engine.write_contexts[conn.id])
-				} else if status == .Complete {
-					stats_inc_request(&engine.server.stats)
-
-					res: Response
-					router_dispatch(&engine.server.router, &req, &res)
-					res.keep_alive = req.keep_alive
-					conn.keep_alive = req.keep_alive
-
-					written, ok_ser := serialize_response(&res, conn.send_buf)
-					if !ok_ser {
-						win_release_connection(engine, conn)
-						continue
-					}
-
-					conn.send_len = written
-					conn.send_pos = 0
-
-					rem := conn.recv_len - consumed
-					if rem > 0 {
-						copy(conn.recv_buf[:rem], conn.recv_buf[consumed : conn.recv_len])
-					}
-					conn.recv_len = rem
-
-					if !win_post_write(engine, conn, &engine.write_contexts[conn.id]) {
-						win_release_connection(engine, conn)
-					}
-				}
+				win_process_recv_buffer(engine, conn)
 
 			case .Write:
 				if ctx.conn_id < 0 || ctx.conn_id >= len(engine.pool.connections) do continue
 				conn := &engine.pool.connections[ctx.conn_id]
+				if conn.state == .Free do continue
 				conn.send_pos += bytes
 				stats_add_bytes_sent(&engine.server.stats, bytes)
 
@@ -340,42 +377,17 @@ win_worker_loop :: proc(data: rawptr) {
 					if !win_post_write(engine, conn, &engine.write_contexts[conn.id]) {
 						win_release_connection(engine, conn)
 					}
-				} else {
-					if conn.keep_alive {
-						connection_reset(conn)
+				} else if conn.keep_alive {
+					connection_reset_request(conn)
 
-						// Check if another pipelined request is sitting in the buffer
-						if conn.recv_len > 0 {
-							req: Request
-							consumed, status := parse_request(conn.recv_buf[:conn.recv_len], &req)
-							if status == .Complete {
-								stats_inc_request(&engine.server.stats)
-								res: Response
-								router_dispatch(&engine.server.router, &req, &res)
-								res.keep_alive = req.keep_alive
-								conn.keep_alive = req.keep_alive
-
-								written, ok_ser := serialize_response(&res, conn.send_buf)
-								if ok_ser {
-									conn.send_len = written
-									conn.send_pos = 0
-									rem := conn.recv_len - consumed
-									if rem > 0 {
-										copy(conn.recv_buf[:rem], conn.recv_buf[consumed : conn.recv_len])
-									}
-									conn.recv_len = rem
-									win_post_write(engine, conn, &engine.write_contexts[conn.id])
-									continue
-								}
-							}
-						}
-
-						if !win_post_read(engine, conn, &engine.read_contexts[conn.id]) {
-							win_release_connection(engine, conn)
-						}
-					} else {
+					// Check if another pipelined request is sitting in the buffer
+					if conn.recv_len > 0 {
+						win_process_recv_buffer(engine, conn)
+					} else if !win_post_read(engine, conn, &engine.read_contexts[conn.id]) {
 						win_release_connection(engine, conn)
 					}
+				} else {
+					win_release_connection(engine, conn)
 				}
 
 			case .None:
@@ -463,12 +475,21 @@ start_windows_server :: proc(server: ^Server) {
 
 	fmt.printf("[odnetlib:win] Spawning %d IOCP worker threads on port %d\n", num_workers, server.config.port)
 
+	posted_accepts := 0
 	for i in 0..<NUM_PREPOST_ACCEPTS {
-		win_post_accept(engine, &engine.accept_contexts[i])
+		if win_post_accept(engine, &engine.accept_contexts[i]) {
+			posted_accepts += 1
+		}
 	}
-	fmt.printf("[odnetlib:win] Pre-posted %d AcceptEx sockets in kernel queue\n", NUM_PREPOST_ACCEPTS)
+	if posted_accepts == 0 {
+		fmt.eprintln("[odnetlib:win] Failed to pre-post any AcceptEx sockets")
+		win.closesocket(listen_sock)
+		engine.listen_socket = win.INVALID_SOCKET
+		return
+	}
+	fmt.printf("[odnetlib:win] Pre-posted %d AcceptEx sockets in kernel queue\n", posted_accepts)
 
-	server.running = true
+	sync.atomic_store(&server.running, true)
 	engine.workers = make([dynamic]^thread.Thread, 0, num_workers)
 	for i in 0..<num_workers {
 		t := thread.create_and_start_with_data(engine, win_worker_loop)
@@ -479,5 +500,21 @@ start_windows_server :: proc(server: ^Server) {
 
 	for t in engine.workers {
 		thread.join(t)
+	}
+}
+
+stop_windows_server :: proc(server: ^Server) {
+	if server == nil || server.platform_data == nil do return
+	engine := cast(^Windows_Engine)server.platform_data
+
+	if engine.listen_socket != 0 && engine.listen_socket != win.INVALID_SOCKET {
+		win.closesocket(engine.listen_socket)
+		engine.listen_socket = win.INVALID_SOCKET
+	}
+
+	if engine.iocp != nil && engine.iocp != win.INVALID_HANDLE_VALUE {
+		for _ in 0..<len(engine.workers) {
+			win.PostQueuedCompletionStatus(engine.iocp, 0, 0, nil)
+		}
 	}
 }
