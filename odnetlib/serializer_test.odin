@@ -142,15 +142,22 @@ test_serialize_duplicate_and_conflicting_headers :: proc(t: ^testing.T) {
 	_, ok = serialize_response(&res, buf[:])
 	testing.expect(t, !ok, "conflicting Content-Length must be rejected")
 
-	// Allow single valid Content-Length on HEAD-style 200 with empty body
+	// Reject non-zero Content-Length on non-bodyless 200 with empty body
 	response_init(&res)
-	res.headers[0] = Header{name = "Content-Length", value = "42"}
+	res.headers[0] = Header{name = "Content-Length", value = "500"}
 	res.num_headers = 1
-	n, ok_head := serialize_response(&res, buf[:])
-	testing.expect(t, ok_head, "HEAD-style custom Content-Length should succeed")
+	_, ok = serialize_response(&res, buf[:])
+	testing.expect(t, !ok, "non-zero Content-Length on empty-body 200 must be rejected")
+
+	// Allow matching Content-Length: 0 on 200 with empty body
+	response_init(&res)
+	res.headers[0] = Header{name = "Content-Length", value = "0"}
+	res.num_headers = 1
+	n, ok_zero := serialize_response(&res, buf[:])
+	testing.expect(t, ok_zero, "matching Content-Length: 0 on empty-body 200 should succeed")
 	out := string(buf[:n])
 	testing.expect_value(t, strings.count(out, "Content-Length:"), 1)
-	testing.expect(t, strings.contains(out, "Content-Length: 42\r\n"), "should preserve custom Content-Length")
+	testing.expect(t, strings.contains(out, "Content-Length: 0\r\n"), "should preserve matching Content-Length: 0")
 
 	// Skip duplicate Connection / Server / Date / Content-Type
 	response_init(&res)

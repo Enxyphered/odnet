@@ -107,7 +107,7 @@ serialize_response :: proc(res: ^Response, out_buf: []u8) -> (bytes_written: int
 			if !cl_ok {
 				return 0, false
 			}
-			if !is_bodyless && body_len > 0 && cl_val != body_len {
+			if !is_bodyless && cl_val != body_len {
 				return 0, false
 			}
 			has_custom_content_length = true
