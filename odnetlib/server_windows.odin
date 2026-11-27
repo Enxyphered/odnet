@@ -41,7 +41,13 @@ Overlapped_Context :: struct {
 	socket:      win.SOCKET,
 	wsa_buf:     win.WSABUF,
 	conn_id:     int,
+	generation:  u64,
 	accept_buf:  [128]u8,
+}
+
+Win_Conn_Slot :: struct {
+	generation:  u64,
+	pending_ops: i32,
 }
 
 Win_Lifecycle_State :: enum u32 {
@@ -58,6 +64,7 @@ Windows_Engine :: struct {
 	pool:            Connection_Pool,
 	slist_head:      SLIST_HEADER,
 	slist_entries:   []SLIST_ENTRY,
+	conn_slots:      []Win_Conn_Slot,
 	read_contexts:   []Overlapped_Context,
 	write_contexts:  []Overlapped_Context,
 	accept_contexts: [NUM_PREPOST_ACCEPTS]Overlapped_Context,
@@ -68,11 +75,12 @@ Windows_Engine :: struct {
 	allocator:       mem.Allocator,
 }
 
-context_reset :: proc(ctx: ^Overlapped_Context, op: Op_Type, sock: win.SOCKET, conn_id: int) {
+context_reset :: proc(ctx: ^Overlapped_Context, op: Op_Type, sock: win.SOCKET, conn_id: int, generation: u64 = 0) {
 	ctx.overlapped = {}
 	ctx.op = op
 	ctx.socket = sock
 	ctx.conn_id = conn_id
+	ctx.generation = generation
 	ctx.wsa_buf = {}
 }
 
@@ -131,21 +139,39 @@ win_acquire_connection :: proc(engine: ^Windows_Engine) -> ^Connection {
 
 	conn := &engine.pool.connections[idx]
 	connection_reset_slot(conn)
+	slot := &engine.conn_slots[idx]
+	sync.atomic_add(&slot.generation, 1)
+	// Start at 1 for the active connection reference; each in-flight OVERLAPPED adds 1.
+	sync.atomic_store(&slot.pending_ops, 1)
 	sync.atomic_store(&conn.state, Connection_State.Accepted)
 	return conn
 }
 
+win_slot_release_ref :: proc(engine: ^Windows_Engine, conn: ^Connection) {
+	slot := &engine.conn_slots[conn.id]
+	if sync.atomic_sub(&slot.pending_ops, 1) == 1 {
+		// Only recycle the slot once both the connection and all in-flight OVERLAPPED ops have finished.
+		sync.atomic_store(&conn.state, Connection_State.Free)
+		InterlockedPushEntrySList(&engine.slist_head, &engine.slist_entries[conn.id])
+	}
+}
+
 win_release_connection :: proc(engine: ^Windows_Engine, conn: ^Connection) {
 	if conn == nil do return
-	prev := sync.atomic_exchange(&conn.state, Connection_State.Free)
-	if prev == .Free do return
+	for {
+		state := sync.atomic_load(&conn.state)
+		if state == .Free || state == .Closing do return
+		if _, ok := sync.atomic_compare_exchange_strong(&conn.state, state, Connection_State.Closing); ok {
+			break
+		}
+	}
 
 	if conn.socket != 0 && win.SOCKET(conn.socket) != win.INVALID_SOCKET {
 		win.closesocket(win.SOCKET(conn.socket))
 	}
 	conn.socket = 0
 	stats_dec_connection(&engine.server.stats)
-	InterlockedPushEntrySList(&engine.slist_head, &engine.slist_entries[conn.id])
+	win_slot_release_ref(engine, conn)
 }
 
 win_post_accept :: proc(engine: ^Windows_Engine, ctx: ^Overlapped_Context) -> bool {
@@ -181,11 +207,16 @@ win_post_accept :: proc(engine: ^Windows_Engine, ctx: ^Overlapped_Context) -> bo
 }
 
 win_post_read :: proc(engine: ^Windows_Engine, conn: ^Connection, ctx: ^Overlapped_Context) -> bool {
+	prev_state := sync.atomic_load(&conn.state)
+	if prev_state == .Free || prev_state == .Closing do return false
 	if conn.socket == 0 || win.SOCKET(conn.socket) == win.INVALID_SOCKET do return false
-	context_reset(ctx, .Read, win.SOCKET(conn.socket), conn.id)
 
 	rem := len(conn.recv_buf) - conn.recv_len
 	if rem <= 0 do return false
+
+	slot := &engine.conn_slots[conn.id]
+	gen := sync.atomic_load(&slot.generation)
+	context_reset(ctx, .Read, win.SOCKET(conn.socket), conn.id, gen)
 
 	ctx.wsa_buf.len = win.ULONG(rem)
 	ctx.wsa_buf.buf = cast([^]win.CHAR)&conn.recv_buf[conn.recv_len]
@@ -193,9 +224,12 @@ win_post_read :: proc(engine: ^Windows_Engine, conn: ^Connection, ctx: ^Overlapp
 	flags: win.DWORD = 0
 	bytes_recvd: win.DWORD = 0
 
-	// Set state before WSARecv so another IOCP worker cannot observe the completion before state becomes .Reading.
-	prev_state := sync.atomic_load(&conn.state)
-	sync.atomic_store(&conn.state, Connection_State.Reading)
+	// Set state and increment pending_ops before WSARecv so another IOCP worker
+	// cannot observe the completion before state and refcount reflect the in-flight op.
+	if _, ok := sync.atomic_compare_exchange_strong(&conn.state, prev_state, Connection_State.Reading); !ok {
+		return false
+	}
+	sync.atomic_add(&slot.pending_ops, 1)
 
 	res := win.WSARecv(
 		ctx.socket,
@@ -210,7 +244,8 @@ win_post_read :: proc(engine: ^Windows_Engine, conn: ^Connection, ctx: ^Overlapp
 	if res != 0 {
 		err := win.WSAGetLastError()
 		if err != win.c_int(win.ERROR_IO_PENDING) {
-			sync.atomic_store(&conn.state, prev_state)
+			sync.atomic_compare_exchange_strong(&conn.state, Connection_State.Reading, prev_state)
+			win_slot_release_ref(engine, conn)
 			return false
 		}
 	}
@@ -218,20 +253,28 @@ win_post_read :: proc(engine: ^Windows_Engine, conn: ^Connection, ctx: ^Overlapp
 }
 
 win_post_write :: proc(engine: ^Windows_Engine, conn: ^Connection, ctx: ^Overlapped_Context) -> bool {
+	prev_state := sync.atomic_load(&conn.state)
+	if prev_state == .Free || prev_state == .Closing do return false
 	if conn.socket == 0 || win.SOCKET(conn.socket) == win.INVALID_SOCKET do return false
-	context_reset(ctx, .Write, win.SOCKET(conn.socket), conn.id)
 
 	to_send := conn.send_len - conn.send_pos
 	if to_send <= 0 do return false
+
+	slot := &engine.conn_slots[conn.id]
+	gen := sync.atomic_load(&slot.generation)
+	context_reset(ctx, .Write, win.SOCKET(conn.socket), conn.id, gen)
 
 	ctx.wsa_buf.len = win.ULONG(to_send)
 	ctx.wsa_buf.buf = cast([^]win.CHAR)&conn.send_buf[conn.send_pos]
 
 	bytes_sent: win.DWORD = 0
 
-	// Set state before WSASend so another IOCP worker cannot observe the completion before state becomes .Writing.
-	prev_state := sync.atomic_load(&conn.state)
-	sync.atomic_store(&conn.state, Connection_State.Writing)
+	// Set state and increment pending_ops before WSASend so another IOCP worker
+	// cannot observe the completion before state and refcount reflect the in-flight op.
+	if _, ok := sync.atomic_compare_exchange_strong(&conn.state, prev_state, Connection_State.Writing); !ok {
+		return false
+	}
+	sync.atomic_add(&slot.pending_ops, 1)
 
 	res := win.WSASend(
 		ctx.socket,
@@ -246,7 +289,8 @@ win_post_write :: proc(engine: ^Windows_Engine, conn: ^Connection, ctx: ^Overlap
 	if res != 0 {
 		err := win.WSAGetLastError()
 		if err != win.c_int(win.ERROR_IO_PENDING) {
-			sync.atomic_store(&conn.state, prev_state)
+			sync.atomic_compare_exchange_strong(&conn.state, Connection_State.Writing, prev_state)
+			win_slot_release_ref(engine, conn)
 			return false
 		}
 	}
@@ -314,6 +358,57 @@ win_process_recv_buffer :: proc(engine: ^Windows_Engine, conn: ^Connection) {
 	}
 }
 
+win_handle_io_completion :: proc(engine: ^Windows_Engine, ctx: ^Overlapped_Context, bytes: int, internal_status: win.ULONG_PTR) {
+	if ctx.conn_id < 0 || ctx.conn_id >= len(engine.pool.connections) do return
+
+	conn := &engine.pool.connections[ctx.conn_id]
+	slot := &engine.conn_slots[ctx.conn_id]
+
+	// Guard against stale OVERLAPPED completions from an earlier slot generation.
+	if ctx.generation != sync.atomic_load(&slot.generation) do return
+	defer win_slot_release_ref(engine, conn)
+
+	if bytes == 0 || internal_status != 0 {
+		win_release_connection(engine, conn)
+		return
+	}
+
+	state := sync.atomic_load(&conn.state)
+	if state == .Free || state == .Closing {
+		return
+	}
+
+	switch ctx.op {
+	case .Read:
+		conn.recv_len += bytes
+		stats_add_bytes_recv(&engine.server.stats, bytes)
+		win_process_recv_buffer(engine, conn)
+
+	case .Write:
+		conn.send_pos += bytes
+		stats_add_bytes_sent(&engine.server.stats, bytes)
+
+		if conn.send_pos < conn.send_len {
+			if !win_post_write(engine, conn, &engine.write_contexts[conn.id]) {
+				win_release_connection(engine, conn)
+			}
+		} else if conn.keep_alive {
+			connection_reset_request(conn)
+
+			// Check if another pipelined request is sitting in the buffer
+			if conn.recv_len > 0 {
+				win_process_recv_buffer(engine, conn)
+			} else if !win_post_read(engine, conn, &engine.read_contexts[conn.id]) {
+				win_release_connection(engine, conn)
+			}
+		} else {
+			win_release_connection(engine, conn)
+		}
+
+	case .Accept, .None:
+	}
+}
+
 win_worker_loop :: proc(data: rawptr) {
 	engine := cast(^Windows_Engine)data
 	entries: [MAX_GQCS_ENTRIES]win.OVERLAPPED_ENTRY
@@ -342,14 +437,6 @@ win_worker_loop :: proc(data: rawptr) {
 
 			ctx := cast(^Overlapped_Context)entry.lpOverlapped
 			bytes := int(entry.dwNumberOfBytesTransferred)
-
-			if (bytes == 0 || entry.Internal != 0) && ctx.op != .Accept {
-				if ctx.conn_id >= 0 && ctx.conn_id < len(engine.pool.connections) {
-					conn := &engine.pool.connections[ctx.conn_id]
-					win_release_connection(engine, conn)
-				}
-				continue
-			}
 
 			switch ctx.op {
 			case .Accept:
@@ -391,37 +478,8 @@ win_worker_loop :: proc(data: rawptr) {
 					fmt.eprintln("[odnetlib:win] Failed to re-post AcceptEx")
 				}
 
-			case .Read:
-				if ctx.conn_id < 0 || ctx.conn_id >= len(engine.pool.connections) do continue
-				conn := &engine.pool.connections[ctx.conn_id]
-				if sync.atomic_load(&conn.state) == .Free do continue
-				conn.recv_len += bytes
-				stats_add_bytes_recv(&engine.server.stats, bytes)
-				win_process_recv_buffer(engine, conn)
-
-			case .Write:
-				if ctx.conn_id < 0 || ctx.conn_id >= len(engine.pool.connections) do continue
-				conn := &engine.pool.connections[ctx.conn_id]
-				if sync.atomic_load(&conn.state) == .Free do continue
-				conn.send_pos += bytes
-				stats_add_bytes_sent(&engine.server.stats, bytes)
-
-				if conn.send_pos < conn.send_len {
-					if !win_post_write(engine, conn, &engine.write_contexts[conn.id]) {
-						win_release_connection(engine, conn)
-					}
-				} else if conn.keep_alive {
-					connection_reset_request(conn)
-
-					// Check if another pipelined request is sitting in the buffer
-					if conn.recv_len > 0 {
-						win_process_recv_buffer(engine, conn)
-					} else if !win_post_read(engine, conn, &engine.read_contexts[conn.id]) {
-						win_release_connection(engine, conn)
-					}
-				} else {
-					win_release_connection(engine, conn)
-				}
+			case .Read, .Write:
+				win_handle_io_completion(engine, ctx, bytes, entry.Internal)
 
 			case .None:
 			}
@@ -469,6 +527,10 @@ win_cleanup_engine :: proc(engine: ^Windows_Engine) {
 	if engine.slist_entries != nil {
 		delete(engine.slist_entries)
 		engine.slist_entries = nil
+	}
+	if engine.conn_slots != nil {
+		delete(engine.conn_slots)
+		engine.conn_slots = nil
 	}
 	if engine.read_contexts != nil {
 		delete(engine.read_contexts)
@@ -611,6 +673,7 @@ start_windows_server :: proc(server: ^Server) {
 		InterlockedPushEntrySList(&engine.slist_head, &engine.slist_entries[i])
 	}
 
+	engine.conn_slots = make([]Win_Conn_Slot, server.config.max_connections)
 	engine.read_contexts = make([]Overlapped_Context, server.config.max_connections)
 	engine.write_contexts = make([]Overlapped_Context, server.config.max_connections)
 
