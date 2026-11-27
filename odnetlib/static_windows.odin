@@ -67,6 +67,11 @@ static_watcher_worker :: proc(data: rawptr) {
 		wait_res := win.WaitForMultipleObjects(2, &handles[0], win.FALSE, win.INFINITE)
 		if wait_res != win.WAIT_OBJECT_0 + 1 do break
 
+		if !bool(win.FindNextChangeNotification(handle)) {
+			fmt.eprintln("[odnetlib] ERROR: FindNextChangeNotification failed for", watcher.fs_dir, "err:", win.GetLastError())
+			break
+		}
+
 		sync.rw_mutex_lock(&global_static_cache.rw_lock)
 		global_static_cache.version += 1
 		for i in 0 ..< global_static_cache.num_files {
@@ -76,7 +81,6 @@ static_watcher_worker :: proc(data: rawptr) {
 			}
 		}
 		sync.rw_mutex_unlock(&global_static_cache.rw_lock)
-		if !bool(win.FindNextChangeNotification(handle)) do break
 		free_all(context.temp_allocator)
 	}
 }
