@@ -69,15 +69,16 @@ compile_segments :: proc(pattern: string, route: ^Route) -> bool {
 			if route.num_segments >= MAX_SEGMENTS do return false
 
 			seg := &route.segments[route.num_segments]
-			if part[0] == '{' && part[len(part)-1] == '}' {
+			if part[0] == '{' {
+				if part[len(part)-1] != '}' do return false
 				name := part[1 : len(part)-1]
-				if len(name) == 0 do return false
+				if len(name) == 0 || strings.contains_any(name, "{}") do return false
 				seg.kind = .Param
 				seg.name = name
 				route.is_static = false
 			} else if part[0] == ':' {
 				name := part[1:]
-				if len(name) == 0 do return false
+				if len(name) == 0 || strings.contains_any(name, "{}") do return false
 				seg.kind = .Param
 				seg.name = name
 				route.is_static = false
@@ -87,6 +88,7 @@ compile_segments :: proc(pattern: string, route: ^Route) -> bool {
 				route.is_static = false
 				saw_wildcard = true
 			} else {
+				if strings.contains_any(part, "{}") do return false
 				seg.kind = .Static
 				seg.name = part
 			}
@@ -105,15 +107,15 @@ routes_conflict :: proc(a: ^Route, b: ^Route) -> bool {
 		seg_a := &a.segments[i]
 		seg_b := &b.segments[i]
 
-		if seg_a.kind == .Wildcard {
-			if seg_b.kind == .Wildcard {
+		if seg_a.kind == .Wildcard || seg_b.kind == .Wildcard {
+			if seg_a.kind == .Wildcard && seg_b.kind == .Wildcard {
 				return true
 			}
-			// Existing wildcard shadows any non-static route sharing the same prefix
-			if !b.is_static {
-				return true
+			// Wildcard shadows/collides with any non-static route sharing the same prefix
+			if seg_a.kind == .Wildcard {
+				return !b.is_static
 			}
-			return false
+			return !a.is_static
 		}
 
 		if seg_a.kind == .Static && seg_b.kind == .Static {
@@ -150,6 +152,10 @@ router_check_collision :: proc(r: ^Router, method: Method, pattern: string) -> (
 }
 
 router_add :: proc(r: ^Router, method: Method, pattern: string, handler: Handler_Proc) -> bool {
+	if handler == nil {
+		fmt.eprintln("[odnetlib] ERROR: Route handler cannot be nil for pattern:", pattern)
+		return false
+	}
 	if r.num_routes >= MAX_ROUTES {
 		fmt.eprintln("[odnetlib] ERROR: Maximum route limit reached:", MAX_ROUTES)
 		return false
@@ -337,7 +343,9 @@ router_dispatch :: proc(r: ^Router, req: ^Request, res: ^Response) {
 	if method_matched {
 		res.status = .Method_Not_Allowed
 		response_set_body_string(res, "405 Method Not Allowed\n", "text/plain; charset=utf-8")
-	} else {
+	} else if r.not_found != nil {
 		r.not_found(req, res)
+	} else {
+		default_not_found(req, res)
 	}
 }

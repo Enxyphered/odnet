@@ -1,5 +1,6 @@
 package odnetlib
 
+import "core:fmt"
 import "core:testing"
 
 dummy_handler :: proc(req: ^Request, res: ^Response) {}
@@ -77,6 +78,7 @@ test_wildcard_fallback_behavior :: proc(t: ^testing.T) {
 		req := Request{method = .GET, path = "/"}
 		res: Response
 		router_dispatch(&r, &req, &res)
+		testing.expect_value(t, res.status, Status_Code.OK)
 		testing.expect_value(t, string(res.body), "root")
 	}
 
@@ -85,6 +87,7 @@ test_wildcard_fallback_behavior :: proc(t: ^testing.T) {
 		req := Request{method = .GET, path = "/home"}
 		res: Response
 		router_dispatch(&r, &req, &res)
+		testing.expect_value(t, res.status, Status_Code.OK)
 		testing.expect_value(t, string(res.body), "home")
 	}
 
@@ -93,14 +96,22 @@ test_wildcard_fallback_behavior :: proc(t: ^testing.T) {
 		req := Request{method = .GET, path = "/about"}
 		res: Response
 		router_dispatch(&r, &req, &res)
+		testing.expect_value(t, res.status, Status_Code.OK)
 		testing.expect_value(t, string(res.body), "catchall")
+		testing.expect_value(t, req.num_params, 1)
+		testing.expect_value(t, req.params[0].key, "*")
+		testing.expect_value(t, req.params[0].value, "about")
 	}
 
 	{
 		req := Request{method = .GET, path = "/dashboard/settings"}
 		res: Response
 		router_dispatch(&r, &req, &res)
+		testing.expect_value(t, res.status, Status_Code.OK)
 		testing.expect_value(t, string(res.body), "catchall")
+		testing.expect_value(t, req.num_params, 1)
+		testing.expect_value(t, req.params[0].key, "*")
+		testing.expect_value(t, req.params[0].value, "dashboard/settings")
 	}
 }
 
@@ -267,4 +278,114 @@ test_router_add_validation_and_limits :: proc(t: ^testing.T) {
 
 	_, static_ok := router_check_collision(&r, .GET, "/files/logo.png")
 	testing.expect(t, !static_ok, "Expected static override /files/logo.png not to collide with /files/*")
+
+	// Nil handler and malformed brace patterns
+	testing.expect(t, !router_add(&r, .GET, "/nil-handler", nil), "Expected nil handler to fail")
+	testing.expect(t, !router_add(&r, .GET, "/users/{a}{b}", dummy_handler), "Expected malformed {a}{b} param to fail")
+	testing.expect(t, !router_add(&r, .GET, "/users/{id", dummy_handler), "Expected unclosed {id param to fail")
+	testing.expect(t, !router_add(&r, .GET, "/users/id}", dummy_handler), "Expected stray closing brace id} to fail")
+}
+
+@(test)
+test_reverse_wildcard_and_mixed_param_collisions :: proc(t: ^testing.T) {
+	// Reverse-order wildcard collision: /files/{id} then /files/*
+	{
+		r: Router
+		router_init(&r)
+
+		testing.expect(t, router_add(&r, .GET, "/files/{id}", dummy_handler))
+		conflicting, has_conflict := router_check_collision(&r, .GET, "/files/*")
+		testing.expect(t, has_conflict, "Expected /files/{id} then /files/* to collide")
+		testing.expect_value(t, conflicting, "/files/{id}")
+	}
+
+	// Mixed {id} vs :userId collision
+	{
+		r: Router
+		router_init(&r)
+
+		testing.expect(t, router_add(&r, .GET, "/users/{id}", dummy_handler))
+		conflicting, has_conflict := router_check_collision(&r, .GET, "/users/:userId")
+		testing.expect(t, has_conflict, "Expected {id} and :userId on same segment to collide")
+		testing.expect_value(t, conflicting, "/users/{id}")
+	}
+}
+
+@(test)
+test_param_rollback_on_partial_dynamic_match :: proc(t: ^testing.T) {
+	r: Router
+	router_init(&r)
+
+	testing.expect(t, router_add(&r, .GET, "/users/{id}/settings", handle_users))
+	testing.expect(t, router_add(&r, .GET, "/users/{userId}/profile", handle_user_post))
+
+	{
+		req := Request{method = .GET, path = "/users/42/profile"}
+		res: Response
+		router_dispatch(&r, &req, &res)
+
+		testing.expect_value(t, res.status, Status_Code.OK)
+		testing.expect_value(t, string(res.body), "user_post")
+		testing.expect_value(t, req.num_params, 1)
+		testing.expect_value(t, req.params[0].key, "userId")
+		testing.expect_value(t, req.params[0].value, "42")
+	}
+
+	{
+		req := Request{method = .GET, path = "/users/42/unknown"}
+		res: Response
+		router_dispatch(&r, &req, &res)
+
+		testing.expect_value(t, res.status, Status_Code.Not_Found)
+		testing.expect_value(t, req.num_params, 0)
+	}
+}
+
+@(test)
+test_router_max_routes_and_max_params_boundaries :: proc(t: ^testing.T) {
+	// MAX_ROUTES boundary
+	{
+		defer free_all(context.temp_allocator)
+		r: Router
+		router_init(&r)
+
+		for i in 0..<MAX_ROUTES {
+			pattern := fmt.tprintf("/r/%d", i)
+			testing.expect(t, router_add(&r, .GET, pattern, dummy_handler), "Expected route within MAX_ROUTES to succeed")
+		}
+		testing.expect_value(t, r.num_routes, MAX_ROUTES)
+		testing.expect(t, !router_add(&r, .GET, "/r/overflow", dummy_handler), "Expected route exceeding MAX_ROUTES to fail")
+	}
+
+	// MAX_PARAMS boundary (16 params)
+	{
+		r: Router
+		router_init(&r)
+
+		pattern := "/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}/{p7}/{p8}/{p9}/{p10}/{p11}/{p12}/{p13}/{p14}/{p15}/{p16}"
+		testing.expect(t, router_add(&r, .GET, pattern, handle_item_param))
+
+		req := Request{method = .GET, path = "/v1/v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12/v13/v14/v15/v16"}
+		res: Response
+		router_dispatch(&r, &req, &res)
+
+		testing.expect_value(t, res.status, Status_Code.OK)
+		testing.expect_value(t, req.num_params, MAX_PARAMS)
+		testing.expect_value(t, req.params[0].key, "p1")
+		testing.expect_value(t, req.params[0].value, "v1")
+		testing.expect_value(t, req.params[MAX_PARAMS-1].key, "p16")
+		testing.expect_value(t, req.params[MAX_PARAMS-1].value, "v16")
+	}
+
+	// nil not_found guard in router_dispatch
+	{
+		r: Router
+		router_init(&r)
+		r.not_found = nil
+
+		req := Request{method = .GET, path = "/missing"}
+		res: Response
+		router_dispatch(&r, &req, &res)
+		testing.expect_value(t, res.status, Status_Code.Not_Found)
+	}
 }
