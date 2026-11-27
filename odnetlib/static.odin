@@ -255,9 +255,11 @@ static_cache_preload_file :: proc(file_path: string) -> bool {
 	return static_cache_load_file_internal(file_path, true)
 }
 
-// Recursively preload all files within a directory into in-memory cache
-static_cache_preload_dir :: proc(fs_dir: string) {
-	if !os.exists(fs_dir) || !os.is_dir(fs_dir) do return
+// Recursively preload all files within a directory into in-memory cache.
+// Returns true if all discovered files were preloaded, false if the directory
+// could not be walked or any file failed to load (e.g., cache capacity exceeded).
+static_cache_preload_dir :: proc(fs_dir: string) -> bool {
+	if !os.exists(fs_dir) || !os.is_dir(fs_dir) do return false
 
 	w := os.walker_create(fs_dir)
 	defer os.walker_destroy(&w)
@@ -265,15 +267,39 @@ static_cache_preload_dir :: proc(fs_dir: string) {
 	sync.rw_mutex_lock(&global_static_cache.rw_lock)
 	defer sync.rw_mutex_unlock(&global_static_cache.rw_lock)
 
+	all_loaded := true
+	capacity_warned := false
+	skipped_count := 0
+
 	for info in os.walker_walk(&w) {
 		if _, err := os.walker_error(&w); err != nil {
+			all_loaded = false
 			continue
 		}
 		if info.type == .Directory do continue
 
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-		static_cache_load_file_internal(info.fullpath, true)
+		if !static_cache_load_file_internal(info.fullpath, true) {
+			all_loaded = false
+			skipped_count += 1
+			if global_static_cache.num_files >= MAX_CACHED_FILES && !capacity_warned {
+				capacity_warned = true
+				fmt.eprintln(
+					"[odnetlib] WARNING: Static cache capacity reached (",
+					MAX_CACHED_FILES,
+					"files) while preloading",
+					fs_dir,
+					"- remaining new files will not be preloaded",
+				)
+			}
+		}
 	}
+
+	if skipped_count > 0 && !capacity_warned {
+		fmt.eprintln("[odnetlib] WARNING: Failed to preload", skipped_count, "file(s) from", fs_dir)
+	}
+
+	return all_loaded
 }
 
 // Populate response from a cached entry while caller holds global_static_cache.rw_lock

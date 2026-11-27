@@ -399,6 +399,60 @@ test_static_cache_preload_dir_preserves_temp_allocator :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_static_cache_preload_dir_capacity_truncation :: proc(t: ^testing.T) {
+	sync.guard(&test_static_cache_mutex)
+	defer free_all(context.temp_allocator)
+	defer reset_static_cache()
+
+	testing.expect(t, !static_cache_preload_dir("non_existent_preload_dir_xyz"), "preload should return false for missing directory")
+
+	test_dir := "test_preload_capacity_dir"
+	mk_err := os.make_directory(test_dir)
+	testing.expect(t, mk_err == nil, "make_directory should succeed")
+	if mk_err != nil do return
+
+	file_paths := [3]string{
+		"test_preload_capacity_dir/a.txt",
+		"test_preload_capacity_dir/b.txt",
+		"test_preload_capacity_dir/c.txt",
+	}
+	defer {
+		for p in file_paths {
+			_ = os.remove(p)
+		}
+		_ = os.remove(test_dir)
+	}
+
+	for p in file_paths {
+		write_err := os.write_entire_file(p, transmute([]u8)string("data"))
+		testing.expect(t, write_err == nil, "write_entire_file should succeed")
+		if write_err != nil do return
+	}
+
+	// Happy path: all 3 files fit in empty cache
+	testing.expect(t, static_cache_preload_dir(test_dir), "preload should return true when all files fit")
+	testing.expect_value(t, global_static_cache.num_files, 3)
+
+	// Reset and fill MAX_CACHED_FILES - 2 slots with in_memory entries so only 2 slots remain
+	reset_static_cache()
+	sync.rw_mutex_lock(&global_static_cache.rw_lock)
+	for i in 0 ..< MAX_CACHED_FILES - 2 {
+		idx := static_cache_alloc_slot()
+		testing.expect_value(t, idx, i)
+		global_static_cache.files[idx] = Cached_File{
+			path      = fmt.aprintf("preexisting_%d.txt", i),
+			in_memory = true,
+			valid     = true,
+		}
+	}
+	sync.rw_mutex_unlock(&global_static_cache.rw_lock)
+
+	// Preloading 3 files with only 2 slots free must return false and fill up to MAX_CACHED_FILES
+	testing.expect(t, !static_cache_preload_dir(test_dir), "preload should return false when cache capacity is exceeded")
+	testing.expect_value(t, global_static_cache.num_files, MAX_CACHED_FILES)
+}
+
+@(test)
 test_normalize_static_path :: proc(t: ^testing.T) {
 	testing.expect_value(t, normalize_static_path(".\\css//./app.css"), "css/app.css")
 	testing.expect_value(t, normalize_static_path("static//css/./styles.css"), "static/css/styles.css")
