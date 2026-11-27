@@ -29,6 +29,7 @@ Connection :: struct {
 	scratch_buf:    []u8,
 	
 	keep_alive:     bool,
+	recv_pending:   bool,
 	request_count:  int,
 	last_active_ns: i64,
 }
@@ -66,6 +67,7 @@ connection_reset_slot :: proc(conn: ^Connection) {
 	bump_arena_reset(&conn.arena)
 	conn.arena.peak_used = 0
 	conn.keep_alive = true
+	conn.recv_pending = false
 	conn.request_count = 0
 	conn.last_active_ns = 0
 }

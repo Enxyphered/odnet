@@ -224,6 +224,71 @@ lin_process_recv_buffer :: proc(worker: ^Linux_Worker, engine: ^Linux_Engine, co
 	}
 }
 
+lin_read_and_process :: proc(worker: ^Linux_Worker, engine: ^Linux_Engine, conn: ^Connection, client_fd: linux.Fd) {
+	read_err := false
+	peer_closed := false
+	for conn.state != .Free {
+		buffer_full := false
+		for {
+			rem := len(conn.recv_buf) - conn.recv_len
+			if rem <= 0 {
+				buffer_full = true
+				conn.recv_pending = true
+				break
+			}
+
+			n, r_err := linux.read(client_fd, conn.recv_buf[conn.recv_len:])
+			if r_err == .EINTR do continue
+			if r_err == .EAGAIN || r_err == .EWOULDBLOCK {
+				conn.recv_pending = false
+				break
+			}
+			if r_err != .NONE {
+				read_err = true
+				break
+			}
+			if n == 0 {
+				conn.recv_pending = false
+				peer_closed = true
+				break
+			}
+			conn.recv_len += n
+			stats_add_bytes_recv(&engine.server.stats, n)
+		}
+
+		if read_err {
+			lin_close_connection(worker, engine, conn, client_fd)
+			return
+		}
+
+		if conn.recv_len > 0 && conn.state != .Writing && conn.send_pos >= conn.send_len {
+			lin_process_recv_buffer(worker, engine, conn, client_fd)
+		}
+
+		if conn.state == .Free || peer_closed {
+			break
+		}
+
+		// Drain remaining kernel buffer data if recv_buf filled before EAGAIN and space was freed.
+		if buffer_full && conn.state != .Writing && conn.recv_len < len(conn.recv_buf) {
+			continue
+		}
+		break
+	}
+
+	if conn.state == .Free {
+		return
+	}
+
+	if peer_closed {
+		if conn.send_pos >= conn.send_len {
+			lin_close_connection(worker, engine, conn, client_fd)
+			return
+		}
+		conn.keep_alive = false
+	}
+}
+
 lin_worker_reactor_proc :: proc(data: rawptr) {
 	worker := cast(^Linux_Worker)data
 	engine := worker.engine
@@ -318,62 +383,9 @@ lin_worker_reactor_proc :: proc(data: rawptr) {
 			}
 
 			if .IN in ev.events {
-				read_err := false
-				peer_closed := false
-				for conn.state != .Free {
-					buffer_full := false
-					for {
-						rem := len(conn.recv_buf) - conn.recv_len
-						if rem <= 0 {
-							buffer_full = true
-							break
-						}
-
-						n, r_err := linux.read(client_fd, conn.recv_buf[conn.recv_len:])
-						if r_err == .EINTR do continue
-						if r_err == .EAGAIN || r_err == .EWOULDBLOCK do break
-						if r_err != .NONE {
-							read_err = true
-							break
-						}
-						if n == 0 {
-							peer_closed = true
-							break
-						}
-						conn.recv_len += n
-						stats_add_bytes_recv(&engine.server.stats, n)
-					}
-
-					if read_err {
-						lin_close_connection(worker, engine, conn, client_fd)
-						break
-					}
-
-					if conn.recv_len > 0 && conn.state != .Writing && conn.send_pos >= conn.send_len {
-						lin_process_recv_buffer(worker, engine, conn, client_fd)
-					}
-
-					if conn.state == .Free || peer_closed {
-						break
-					}
-
-					// Drain remaining kernel buffer data if recv_buf filled before EAGAIN and space was freed.
-					if buffer_full && conn.state != .Writing && conn.recv_len < len(conn.recv_buf) {
-						continue
-					}
-					break
-				}
-
+				lin_read_and_process(worker, engine, conn, client_fd)
 				if conn.state == .Free {
 					continue
-				}
-
-				if peer_closed {
-					if conn.send_pos >= conn.send_len {
-						lin_close_connection(worker, engine, conn, client_fd)
-						continue
-					}
-					conn.keep_alive = false
 				}
 			}
 
@@ -392,6 +404,9 @@ lin_worker_reactor_proc :: proc(data: rawptr) {
 						connection_reset_request(conn)
 						if conn.recv_len > 0 {
 							lin_process_recv_buffer(worker, engine, conn, client_fd)
+						}
+						if conn.state != .Free && conn.state != .Writing && conn.recv_pending && conn.recv_len < len(conn.recv_buf) {
+							lin_read_and_process(worker, engine, conn, client_fd)
 						}
 					} else {
 						lin_close_connection(worker, engine, conn, client_fd)
