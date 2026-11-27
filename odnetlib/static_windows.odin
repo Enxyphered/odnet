@@ -6,10 +6,18 @@ import "core:sync"
 import "core:thread"
 import win "core:sys/windows"
 
+static_path_matches_mount :: proc(file_path, norm_mount: string) -> bool {
+	if len(norm_mount) == 0 do return true
+	if len(file_path) < len(norm_mount) do return false
+	if !strings.equal_fold(file_path[:len(norm_mount)], norm_mount) do return false
+	return len(file_path) == len(norm_mount) || file_path[len(norm_mount)] == '/'
+}
+
 static_watcher_worker :: proc(data: rawptr) {
 	mount := cast(^Static_Mount)data
-	w_dir := win.utf8_to_wstring(mount.fs_dir)
-	defer delete(w_dir)
+	w_dir := win.utf8_to_wstring(mount.fs_dir, context.allocator)
+	if w_dir == nil do return
+	defer delete(w_dir, context.allocator)
 
 	handle := win.FindFirstChangeNotificationW(
 		cast(^u16)w_dir,
@@ -19,21 +27,26 @@ static_watcher_worker :: proc(data: rawptr) {
 	if handle == win.INVALID_HANDLE_VALUE do return
 	defer win.FindCloseChangeNotification(handle)
 
+	norm_mount := strings.clone(strings.trim_right(normalize_static_path(mount.fs_dir), "/"), context.allocator)
+	defer delete(norm_mount, context.allocator)
+	free_all(context.temp_allocator)
+
 	for {
 		wait_res := win.WaitForSingleObject(handle, 200)
+		if wait_res == win.WAIT_FAILED do break
 		if wait_res == win.WAIT_OBJECT_0 {
 			sync.rw_mutex_lock(&global_static_cache.rw_lock)
 			global_static_cache.version += 1
-			norm_mount := normalize_static_path(mount.fs_dir)
 			for i in 0 ..< global_static_cache.num_files {
 				f := &global_static_cache.files[i]
-				if strings.has_prefix(f.path, norm_mount) {
+				if static_path_matches_mount(f.path, norm_mount) {
 					f.valid = false
 				}
 			}
 			sync.rw_mutex_unlock(&global_static_cache.rw_lock)
-			win.FindNextChangeNotification(handle)
+			if !bool(win.FindNextChangeNotification(handle)) do break
 		}
+		free_all(context.temp_allocator)
 	}
 }
 
