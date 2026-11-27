@@ -2,17 +2,6 @@ package odnetlib
 
 import "core:strings"
 
-is_tchar :: #force_inline proc(c: u8) -> bool {
-	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
-		return true
-	}
-	switch c {
-	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
-		return true
-	}
-	return false
-}
-
 is_valid_header_name :: proc(name: string) -> bool {
 	if len(name) == 0 {
 		return false
