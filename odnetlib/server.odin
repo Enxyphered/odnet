@@ -123,3 +123,10 @@ server_stop :: proc(s: ^Server) {
 		}
 	}
 }
+
+// Stops the server if running and releases router/static-mount resources.
+server_destroy :: proc(s: ^Server) {
+	if s == nil do return
+	server_stop(s)
+	router_destroy(&s.router)
+}

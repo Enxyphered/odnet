@@ -30,6 +30,7 @@ Static_Mount :: struct {
 	route_prefix: string,
 	fs_dir:       string,
 	options:      Static_Options,
+	watcher:      ^Static_Mount_Watcher,
 }
 
 Cached_File :: struct {

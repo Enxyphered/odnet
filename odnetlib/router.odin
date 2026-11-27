@@ -46,6 +46,24 @@ router_init :: proc(r: ^Router) {
 	r.not_found = default_not_found
 }
 
+// Stops any static mount watchers and frees router-owned static mount resources.
+router_destroy :: proc(r: ^Router) {
+	if r == nil do return
+	for i in 0 ..< r.num_static_mounts {
+		mount := &r.static_mounts[i]
+		stop_static_mount_watcher(mount)
+		if len(mount.route_prefix) > 0 {
+			delete(mount.route_prefix)
+		}
+		if len(mount.fs_dir) > 0 {
+			delete(mount.fs_dir)
+		}
+		mount^ = {}
+	}
+	r.num_static_mounts = 0
+	r.num_routes = 0
+}
+
 // Parses route pattern segments at registration time (e.g. "/books/{shortId}/delete").
 // Returns false if the pattern has empty param names, non-terminal wildcards, or exceeds MAX_SEGMENTS.
 compile_segments :: proc(pattern: string, route: ^Route) -> bool {

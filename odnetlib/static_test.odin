@@ -564,3 +564,53 @@ test_serve_file_immutable_cache_control :: proc(t: ^testing.T) {
 	testing.expect(t, has_cache_ctrl, "Expected Cache-Control header")
 	testing.expect_value(t, cache_ctrl, "public, max-age=3600, immutable")
 }
+
+@(test)
+test_static_mount_watcher_lifecycle :: proc(t: ^testing.T) {
+	sync.guard(&test_static_cache_mutex)
+	defer free_all(context.temp_allocator)
+	defer reset_static_cache()
+
+	// Nil and idempotent guards
+	router_destroy(nil)
+	server_destroy(nil)
+	stop_static_mount_watcher(nil)
+
+	test_dir := "test_static_watcher_lifecycle_dir"
+	test_file := "test_static_watcher_lifecycle_dir/app.txt"
+	mk_err := os.make_directory(test_dir)
+	testing.expect(t, mk_err == nil, "make_directory should succeed")
+	if mk_err != nil do return
+	defer {
+		_ = os.remove(test_file)
+		_ = os.remove(test_dir)
+	}
+
+	write_err := os.write_entire_file(test_file, transmute([]u8)string("watcher lifecycle"))
+	testing.expect(t, write_err == nil, "write_entire_file should succeed")
+	if write_err != nil do return
+
+	r: Router
+	router_init(&r)
+	ok := router_add_static_mount(&r, "/static/", test_dir)
+	testing.expect(t, ok, "router_add_static_mount should succeed")
+	testing.expect_value(t, r.num_static_mounts, 1)
+	when ODIN_OS == .Windows {
+		testing.expect(t, r.static_mounts[0].watcher != nil, "Expected Windows watcher to be created")
+	}
+
+	router_destroy(&r)
+	testing.expect_value(t, r.num_static_mounts, 0)
+	testing.expect(t, r.static_mounts[0].watcher == nil, "Expected watcher to be cleared after destroy")
+	// Second destroy must be a safe no-op
+	router_destroy(&r)
+
+	// Server lifecycle with non-existent mount directory (worker exits early) + valid mount
+	s: Server
+	server_init(&s)
+	testing.expect(t, server_static(&s, "/missing", "nonexistent_watcher_dir_xyz"), "server_static should register mount")
+	testing.expect(t, server_static(&s, "/assets", test_dir), "server_static should register valid mount")
+	server_destroy(&s)
+	testing.expect_value(t, s.router.num_static_mounts, 0)
+	server_destroy(&s)
+}
