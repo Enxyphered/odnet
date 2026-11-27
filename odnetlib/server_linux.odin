@@ -503,7 +503,8 @@ start_linux_server :: proc(server: ^Server) {
 		}
 
 		l_ev: linux.EPoll_Event
-		l_ev.events = {.IN, .ET}
+		// Level-triggered so transient accept errors (e.g. EMFILE/ENFILE) don't permanently stall the listener
+		l_ev.events = {.IN}
 		l_ev.data.u64 = LISTENER_TOKEN
 		if linux.epoll_ctl(epfd, .ADD, listen_fd, &l_ev) != .NONE {
 			fmt.eprintln("[odnetlib:linux] Failed to register listener on epoll for worker", i)
