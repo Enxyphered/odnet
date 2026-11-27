@@ -389,3 +389,56 @@ test_router_max_routes_and_max_params_boundaries :: proc(t: ^testing.T) {
 		testing.expect_value(t, res.status, Status_Code.Not_Found)
 	}
 }
+
+@(test)
+test_dynamic_route_shadowing_and_ambiguity :: proc(t: ^testing.T) {
+	// Wildcard shadowing across param vs static prefix: /{tenant}/* and /admin/{id}
+	{
+		r: Router
+		router_init(&r)
+
+		testing.expect(t, router_add(&r, .GET, "/{tenant}/*", dummy_handler))
+		conflicting, has_conflict := router_check_collision(&r, .GET, "/admin/{id}")
+		testing.expect(t, has_conflict, "Expected /{tenant}/* to shadow /admin/{id}")
+		testing.expect_value(t, conflicting, "/{tenant}/*")
+	}
+
+	// Reverse order: /admin/{id} then /{tenant}/*
+	{
+		r: Router
+		router_init(&r)
+
+		testing.expect(t, router_add(&r, .GET, "/admin/{id}", dummy_handler))
+		conflicting, has_conflict := router_check_collision(&r, .GET, "/{tenant}/*")
+		testing.expect(t, has_conflict, "Expected /{tenant}/* to conflict with /admin/{id}")
+		testing.expect_value(t, conflicting, "/admin/{id}")
+	}
+
+	// Ambiguous dynamic routes with static/param crossover: /users/{id}/settings and /users/admin/{tab}
+	{
+		r: Router
+		router_init(&r)
+
+		testing.expect(t, router_add(&r, .GET, "/users/{id}/settings", dummy_handler))
+		conflicting, has_conflict := router_check_collision(&r, .GET, "/users/admin/{tab}")
+		testing.expect(t, has_conflict, "Expected /users/{id}/settings and /users/admin/{tab} to conflict")
+		testing.expect_value(t, conflicting, "/users/{id}/settings")
+	}
+
+	// Non-conflicting dynamic routes (differing static segment or differing segment count)
+	{
+		r: Router
+		router_init(&r)
+
+		testing.expect(t, router_add(&r, .GET, "/users/{id}/settings", dummy_handler))
+
+		_, diff_static := router_check_collision(&r, .GET, "/users/admin/profile")
+		testing.expect(t, !diff_static, "Expected static route /users/admin/profile not to conflict with dynamic route")
+
+		_, diff_len := router_check_collision(&r, .GET, "/users/admin/{tab}/extra")
+		testing.expect(t, !diff_len, "Expected different segment count /users/admin/{tab}/extra not to conflict")
+
+		_, diff_prefix := router_check_collision(&r, .GET, "/posts/admin/{tab}")
+		testing.expect(t, !diff_prefix, "Expected different static prefix /posts/admin/{tab} not to conflict")
+	}
+}

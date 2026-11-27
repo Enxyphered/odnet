@@ -102,32 +102,23 @@ compile_segments :: proc(pattern: string, route: ^Route) -> bool {
 routes_conflict :: proc(a: ^Route, b: ^Route) -> bool {
 	if a.method != b.method do return false
 
+	// Static routes run in Tier 1 before dynamic routes in Tier 3, so they never conflict with each other
+	if a.is_static != b.is_static do return false
+
 	min_segs := min(a.num_segments, b.num_segments)
 	for i in 0..<min_segs {
 		seg_a := &a.segments[i]
 		seg_b := &b.segments[i]
 
 		if seg_a.kind == .Wildcard || seg_b.kind == .Wildcard {
-			if seg_a.kind == .Wildcard && seg_b.kind == .Wildcard {
-				return true
-			}
-			// Wildcard shadows/collides with any non-static route sharing the same prefix
-			if seg_a.kind == .Wildcard {
-				return !b.is_static
-			}
-			return !a.is_static
+			return true
 		}
 
 		if seg_a.kind == .Static && seg_b.kind == .Static {
 			if seg_a.name != seg_b.name do return false
-		} else if seg_a.kind == .Param && seg_b.kind == .Param {
-			// Both occupy the same dynamic parameter slot (e.g. {shortId} and {bookId})
-			continue
-		} else {
-			// Different segment kinds (e.g. one is static override, one is dynamic param)
-			// Specific static routes take priority over generic dynamic routes in Tier 1
-			return false
 		}
+		// Otherwise at least one segment is .Param (and both routes are dynamic in Tier 3),
+		// so both can match the same path segment and we must keep checking.
 	}
 	return a.num_segments == b.num_segments
 }
