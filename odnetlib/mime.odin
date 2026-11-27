@@ -7,8 +7,20 @@ mime_lookup_ext :: proc(ext: string) -> string {
 	if len(e) > 0 && e[0] == '.' {
 		e = e[1:]
 	}
+	if len(e) == 0 || len(e) > 16 {
+		return "application/octet-stream"
+	}
 
-	switch e {
+	buf: [16]u8
+	for i in 0 ..< len(e) {
+		c := e[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[i] = c
+	}
+
+	switch string(buf[:len(e)]) {
 	// Text & Code
 	case "html", "htm":   return "text/html; charset=utf-8"
 	case "css":           return "text/css; charset=utf-8"
@@ -50,9 +62,11 @@ mime_lookup_ext :: proc(ext: string) -> string {
 }
 
 mime_lookup :: proc(filepath_or_name: string) -> string {
-	last_dot := strings.last_index_byte(filepath_or_name, '.')
-	if last_dot < 0 {
+	last_slash := max(strings.last_index_byte(filepath_or_name, '/'), strings.last_index_byte(filepath_or_name, '\\'))
+	base := filepath_or_name[last_slash + 1:]
+	last_dot := strings.last_index_byte(base, '.')
+	if last_dot <= 0 {
 		return "application/octet-stream"
 	}
-	return mime_lookup_ext(filepath_or_name[last_dot:])
+	return mime_lookup_ext(base[last_dot:])
 }

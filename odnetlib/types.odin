@@ -146,7 +146,11 @@ hex_to_int :: #force_inline proc(c: u8) -> int {
 }
 
 url_decode :: proc(s: string, allocator := context.temp_allocator) -> string {
-	b := strings.builder_make(allocator)
+	if strings.index_any(s, "%+") < 0 {
+		return strings.clone(s, allocator)
+	}
+
+	b := strings.builder_make_len_cap(0, len(s), allocator)
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
 		if c == '+' {
@@ -183,11 +187,15 @@ get_query_param :: proc(query_str: string, key: string, allocator := context.tem
 		if eq_idx >= 0 {
 			k := pair[:eq_idx]
 			v := pair[eq_idx + 1:]
-			if k == key {
+			decoded_k := url_decode(k, context.temp_allocator) if strings.index_any(k, "%+") >= 0 else k
+			if decoded_k == key {
 				return url_decode(v, allocator), true
 			}
-		} else if pair == key {
-			return "", true
+		} else {
+			decoded_k := url_decode(pair, context.temp_allocator) if strings.index_any(pair, "%+") >= 0 else pair
+			if decoded_k == key {
+				return "", true
+			}
 		}
 	}
 	return "", false
@@ -225,11 +233,27 @@ response_init :: proc(res: ^Response) {
 	res.keep_alive = true
 }
 
-response_add_header :: proc(res: ^Response, name: string, value: string) {
+@(private)
+contains_crlf_or_nul :: proc(s: string) -> bool {
+	for i in 0 ..< len(s) {
+		switch s[i] {
+		case '\r', '\n', 0:
+			return true
+		}
+	}
+	return false
+}
+
+response_add_header :: proc(res: ^Response, name: string, value: string) -> bool {
+	if contains_crlf_or_nul(name) || contains_crlf_or_nul(value) {
+		return false
+	}
 	if res.num_headers < len(res.headers) {
 		res.headers[res.num_headers] = Header{name = name, value = value}
 		res.num_headers += 1
+		return true
 	}
+	return false
 }
 
 response_set_body :: proc(res: ^Response, body: []u8, content_type: string = "text/plain; charset=utf-8") {
@@ -281,9 +305,13 @@ stats_inc_request :: proc(s: ^Server_Stats) {
 }
 
 stats_add_bytes_recv :: proc(s: ^Server_Stats, count: int) {
-	sync.atomic_add(&s.bytes_received, u64(count))
+	if count > 0 {
+		sync.atomic_add(&s.bytes_received, u64(count))
+	}
 }
 
 stats_add_bytes_sent :: proc(s: ^Server_Stats, count: int) {
-	sync.atomic_add(&s.bytes_sent, u64(count))
+	if count > 0 {
+		sync.atomic_add(&s.bytes_sent, u64(count))
+	}
 }

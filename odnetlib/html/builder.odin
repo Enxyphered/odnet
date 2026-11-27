@@ -28,7 +28,7 @@ escape_html :: proc(b: ^strings.Builder, s: string) {
 
 // Return an escaped HTML string allocated with allocator
 escape_string :: proc(s: string, allocator := context.allocator) -> string {
-	b := strings.builder_make(allocator)
+	b := strings.builder_make_len_cap(0, len(s), allocator)
 	escape_html(&b, s)
 	return strings.to_string(b)
 }
