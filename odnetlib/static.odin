@@ -55,21 +55,69 @@ Static_Cache :: struct {
 
 global_static_cache: Static_Cache
 
-// Normalize relative static paths to consistent forward slashes without leading ./
+// Normalize static paths to consistent forward slashes with collapsed . and // segments
 normalize_static_path :: proc(p: string, allocator := context.temp_allocator) -> string {
-	b := strings.builder_make(allocator)
-	for i in 0 ..< len(p) {
-		if p[i] == '\\' {
-			strings.write_byte(&b, '/')
-		} else {
-			strings.write_byte(&b, p[i])
-		}
-	}
-	res := strings.to_string(b)
-	if strings.has_prefix(res, "./") {
-		res = res[2:]
+	if len(p) == 0 do return ""
+	slash_path, _ := strings.replace_all(p, "\\", "/", context.temp_allocator)
+	cleaned, _ := filepath.clean(slash_path, context.temp_allocator)
+	res, replaced := strings.replace_all(cleaned, "\\", "/", allocator)
+	if !replaced {
+		return strings.clone(res, allocator)
 	}
 	return res
+}
+
+// Compare normalized cache keys (case-insensitive on Windows, case-sensitive elsewhere)
+static_cache_paths_equal :: proc(a, b: string) -> bool {
+	when ODIN_OS == .Windows {
+		return strings.equal_fold(a, b)
+	} else {
+		return a == b
+	}
+}
+
+// Strip optional RFC 9110 weak ETag prefix ("W/") and surrounding whitespace
+strip_weak_etag :: proc(tag: string) -> string {
+	t := strings.trim_space(tag)
+	if strings.has_prefix(t, "W/") {
+		t = t[2:]
+	}
+	return t
+}
+
+// Check whether an If-None-Match header value matches the entry's ETag (supports *, comma-separated lists, and W/"..." weak comparison)
+if_none_match_matches :: proc(inm, etag: string) -> bool {
+	inm_trimmed := strings.trim_space(inm)
+	if inm_trimmed == "*" {
+		return true
+	}
+
+	target := strip_weak_etag(etag)
+	i := 0
+	for i < len(inm_trimmed) {
+		for i < len(inm_trimmed) && (inm_trimmed[i] == ' ' || inm_trimmed[i] == '\t' || inm_trimmed[i] == ',') {
+			i += 1
+		}
+		if i >= len(inm_trimmed) do break
+
+		start := i
+		in_quotes := false
+		for i < len(inm_trimmed) {
+			c := inm_trimmed[i]
+			if c == '"' {
+				in_quotes = !in_quotes
+			} else if c == ',' && !in_quotes {
+				break
+			}
+			i += 1
+		}
+
+		token := strings.trim_space(inm_trimmed[start:i])
+		if token == "*" || strip_weak_etag(token) == target {
+			return true
+		}
+	}
+	return false
 }
 
 // Clean and validate relative file path to prevent directory traversal attacks
@@ -105,7 +153,7 @@ clean_relative_path :: proc(rel: string) -> (string, bool) {
 // Find cache slot index by normalized path (caller must hold shared or write lock)
 static_cache_find_slot :: proc(norm_target: string) -> int {
 	for i in 0 ..< global_static_cache.num_files {
-		if global_static_cache.files[i].path == norm_target {
+		if static_cache_paths_equal(global_static_cache.files[i].path, norm_target) {
 			return i
 		}
 	}
@@ -247,7 +295,7 @@ serve_cached_entry :: proc(req: ^Request, res: ^Response, entry: ^Cached_File, o
 	// HTTP/1.1 Conditional Cache validation (304 Not Modified)
 	// Per RFC 9110 §13.1.3, ignore If-Modified-Since when If-None-Match is present
 	if inm, ok := get_header(req, "If-None-Match"); ok {
-		if inm == etag || inm == "*" {
+		if if_none_match_matches(inm, etag) {
 			res.status = .Not_Modified
 			res.content_type = entry.content_type
 			res.body = nil

@@ -343,3 +343,108 @@ test_static_cache_preload_dir_preserves_temp_allocator :: proc(t: ^testing.T) {
 	_ = fmt.tprintf("overwrite-check-%d", 999999)
 	testing.expect_value(t, caller_temp, "caller-temp-42")
 }
+
+@(test)
+test_normalize_static_path :: proc(t: ^testing.T) {
+	testing.expect_value(t, normalize_static_path(".\\css//./app.css"), "css/app.css")
+	testing.expect_value(t, normalize_static_path("static//css/./styles.css"), "static/css/styles.css")
+	testing.expect_value(t, normalize_static_path("./index.html"), "index.html")
+	testing.expect_value(t, normalize_static_path("."), ".")
+	testing.expect_value(t, normalize_static_path(""), "")
+}
+
+@(test)
+test_if_none_match_lists_and_weak_etags :: proc(t: ^testing.T) {
+	sync.guard(&test_static_cache_mutex)
+	defer reset_static_cache()
+	test_file := "test_static_inm_list.txt"
+	write_err := os.write_entire_file(test_file, transmute([]u8)string("inm list content"))
+	testing.expect(t, write_err == nil, "write_entire_file should succeed")
+	if write_err != nil do return
+	defer { _ = os.remove(test_file) }
+
+	req := Request{method = .GET, path = "/test_static_inm_list.txt"}
+	res: Response
+	testing.expect(t, serve_file(&req, &res, test_file), "initial serve_file should succeed")
+
+	etag := ""
+	for i in 0 ..< res.num_headers {
+		if res.headers[i].name == "ETag" {
+			etag = res.headers[i].value
+			break
+		}
+	}
+	testing.expect(t, len(etag) > 0, "Expected ETag header")
+
+	// Weak ETag match: W/"..."
+	weak_hdr := string(append_bytes_temp("W/", etag))
+	req_weak := Request{method = .GET, path = "/test_static_inm_list.txt"}
+	req_weak.headers[0] = Header{name = "If-None-Match", value = weak_hdr}
+	req_weak.num_headers = 1
+	res_weak: Response
+	testing.expect(t, serve_file(&req_weak, &res_weak, test_file), "serve_file should succeed for weak ETag")
+	testing.expect_value(t, res_weak.status, Status_Code.Not_Modified)
+
+	// Comma-separated list with weak ETag
+	list_hdr := string(append_bytes_temp("\"other-etag\", ", weak_hdr, ", \"another\""))
+	req_list := Request{method = .GET, path = "/test_static_inm_list.txt"}
+	req_list.headers[0] = Header{name = "If-None-Match", value = list_hdr}
+	req_list.num_headers = 1
+	res_list: Response
+	testing.expect(t, serve_file(&req_list, &res_list, test_file), "serve_file should succeed for ETag list")
+	testing.expect_value(t, res_list.status, Status_Code.Not_Modified)
+
+	// Non-matching list returns 200 OK
+	req_miss := Request{method = .GET, path = "/test_static_inm_list.txt"}
+	req_miss.headers[0] = Header{name = "If-None-Match", value = "\"nope\", W/\"also-nope\""}
+	req_miss.num_headers = 1
+	res_miss: Response
+	testing.expect(t, serve_file(&req_miss, &res_miss, test_file), "serve_file should succeed on non-matching ETag list")
+	testing.expect_value(t, res_miss.status, Status_Code.OK)
+}
+
+append_bytes_temp :: proc(parts: ..string) -> []u8 {
+	total := 0
+	for p in parts do total += len(p)
+	buf := make([]u8, total, context.temp_allocator)
+	offset := 0
+	for p in parts {
+		copy(buf[offset:], p)
+		offset += len(p)
+	}
+	return buf
+}
+
+@(test)
+test_windows_case_insensitive_cache_and_mount_matching :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows {
+		sync.guard(&test_static_cache_mutex)
+		defer reset_static_cache()
+
+		// Mount matching edge cases: ".", non-ASCII, and prefix boundaries
+		testing.expect(t, static_path_matches_mount("css/app.css", "."), "dot mount should match relative paths")
+		testing.expect(t, static_path_matches_mount("Static/css/app.css", "static"), "case-insensitive mount match")
+		testing.expect(t, !static_path_matches_mount("static_other/app.css", "static"), "must not match partial segment")
+		testing.expect(t, static_path_matches_mount("ü/app.css", "Ü"), "non-ASCII case-insensitive mount match")
+		testing.expect(t, !static_path_matches_mount("stätic/app.css", "static"), "non-ASCII non-matching segment must not slice mid-rune")
+		testing.expect(t, static_path_matches_mount("a/b/c.txt", "A/B"), "multi-segment mount match")
+
+		// Case-insensitive cache key lookup on Windows
+		test_file := "test_Case_Cache.txt"
+		write_err := os.write_entire_file(test_file, transmute([]u8)string("case cache"))
+		testing.expect(t, write_err == nil, "write_entire_file should succeed")
+		if write_err != nil do return
+		defer { _ = os.remove(test_file) }
+
+		opts := DEFAULT_STATIC_OPTIONS
+		opts.in_memory = true
+		testing.expect(t, static_cache_preload_file(test_file), "preload should succeed")
+		_ = os.remove(test_file)
+
+		req := Request{method = .GET, path = "/TEST_CASE_CACHE.TXT"}
+		res: Response
+		testing.expect(t, serve_file(&req, &res, "TEST_CASE_CACHE.TXT", opts), "in_memory serve_file should match case-insensitively on Windows")
+		testing.expect_value(t, res.status, Status_Code.OK)
+		testing.expect_value(t, string(res.body), "case cache")
+	}
+}
