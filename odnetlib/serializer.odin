@@ -2,10 +2,33 @@ package odnetlib
 
 import "core:strings"
 
+is_tchar :: #force_inline proc(c: u8) -> bool {
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	}
+	return false
+}
+
+is_valid_header_name :: proc(name: string) -> bool {
+	if len(name) == 0 {
+		return false
+	}
+	for i in 0..<len(name) {
+		if !is_tchar(name[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 has_invalid_header_chars :: proc(s: string) -> bool {
 	for i in 0..<len(s) {
 		c := s[i]
-		if c == '\r' || c == '\n' || c == 0 {
+		if (c < 0x20 && c != '\t') || c == 0x7F {
 			return true
 		}
 	}
@@ -62,7 +85,11 @@ fast_write_str :: #force_inline proc(buf: []u8, offset: int, s: string) -> (int,
 
 // Serializes an HTTP/1.1 response into the destination buffer.
 serialize_response :: proc(res: ^Response, out_buf: []u8) -> (bytes_written: int, ok: bool) {
-	if len(out_buf) < 512 do return 0, false
+	if res == nil do return 0, false
+	status_code := int(res.status)
+	if status_code < 100 || status_code > 599 {
+		return 0, false
+	}
 	if res.num_headers < 0 || res.num_headers > len(res.headers) {
 		return 0, false
 	}
@@ -70,13 +97,30 @@ serialize_response :: proc(res: ^Response, out_buf: []u8) -> (bytes_written: int
 		return 0, false
 	}
 
+	is_1xx_or_204 := (status_code >= 100 && status_code < 200) || status_code == 204
+	is_bodyless := is_1xx_or_204 || status_code == 304
+	body_len := len(res.body)
+
 	has_custom_content_length := false
 	for i in 0..<res.num_headers {
 		h := res.headers[i]
-		if has_invalid_header_chars(h.name) || has_invalid_header_chars(h.value) {
+		if !is_valid_header_name(h.name) || has_invalid_header_chars(h.value) {
+			return 0, false
+		}
+		if strings.equal_fold(h.name, "Transfer-Encoding") {
 			return 0, false
 		}
 		if strings.equal_fold(h.name, "Content-Length") {
+			if has_custom_content_length || is_1xx_or_204 {
+				return 0, false
+			}
+			cl_val, cl_ok := fast_parse_int(h.value)
+			if !cl_ok {
+				return 0, false
+			}
+			if !is_bodyless && body_len > 0 && cl_val != body_len {
+				return 0, false
+			}
 			has_custom_content_length = true
 		}
 	}
@@ -85,7 +129,7 @@ serialize_response :: proc(res: ^Response, out_buf: []u8) -> (bytes_written: int
 
 	// 1. Status-Line: HTTP/1.1 200 OK\r\n
 	cur = fast_write_str(out_buf, cur, "HTTP/1.1 ") or_return
-	cur = fast_write_int(out_buf, cur, int(res.status)) or_return
+	cur = fast_write_int(out_buf, cur, status_code) or_return
 	cur = fast_write_str(out_buf, cur, " ") or_return
 	cur = fast_write_str(out_buf, cur, status_reason(res.status)) or_return
 	cur = fast_write_str(out_buf, cur, "\r\n") or_return
@@ -100,17 +144,15 @@ serialize_response :: proc(res: ^Response, out_buf: []u8) -> (bytes_written: int
 	cur = fast_write_str(out_buf, cur, "\r\n") or_return
 
 	// 4. Content-Type
-	if len(res.content_type) > 0 {
+	emitted_content_type := len(res.content_type) > 0
+	if emitted_content_type {
 		cur = fast_write_str(out_buf, cur, "Content-Type: ") or_return
 		cur = fast_write_str(out_buf, cur, res.content_type) or_return
 		cur = fast_write_str(out_buf, cur, "\r\n") or_return
 	}
 
-	// 5. Content-Length (omitted for 1xx/204 per RFC 9112 §6.3, or if already supplied)
-	body_len := len(res.body)
-	status_code := int(res.status)
-	is_1xx_or_204 := (status_code >= 100 && status_code < 200) || res.status == .No_Content
-	if !is_1xx_or_204 && !has_custom_content_length {
+	// 5. Content-Length (omitted for 1xx/204/304 per RFC 9112 §6.3, or if already supplied)
+	if !is_bodyless && !has_custom_content_length {
 		cur = fast_write_str(out_buf, cur, "Content-Length: ") or_return
 		cur = fast_write_int(out_buf, cur, body_len) or_return
 		cur = fast_write_str(out_buf, cur, "\r\n") or_return
@@ -123,9 +165,23 @@ serialize_response :: proc(res: ^Response, out_buf: []u8) -> (bytes_written: int
 		cur = fast_write_str(out_buf, cur, "Connection: close\r\n") or_return
 	}
 
-	// 7. Custom headers
+	// 7. Custom headers (skipping headers already controlled/emitted above)
 	for i in 0..<res.num_headers {
 		h := res.headers[i]
+		if strings.equal_fold(h.name, "Server") ||
+		   strings.equal_fold(h.name, "Date") ||
+		   strings.equal_fold(h.name, "Connection") {
+			continue
+		}
+		if strings.equal_fold(h.name, "Content-Type") {
+			if emitted_content_type {
+				continue
+			}
+			emitted_content_type = true
+		}
+		if is_bodyless && strings.equal_fold(h.name, "Content-Length") {
+			continue
+		}
 		cur = fast_write_str(out_buf, cur, h.name) or_return
 		cur = fast_write_str(out_buf, cur, ": ") or_return
 		cur = fast_write_str(out_buf, cur, h.value) or_return
@@ -135,8 +191,8 @@ serialize_response :: proc(res: ^Response, out_buf: []u8) -> (bytes_written: int
 	// 8. End of headers
 	cur = fast_write_str(out_buf, cur, "\r\n") or_return
 
-	// 9. Append body
-	if body_len > 0 {
+	// 9. Append body (omitted for 1xx, 204, and 304)
+	if !is_bodyless && body_len > 0 {
 		if body_len > len(out_buf) - cur {
 			return 0, false
 		}
