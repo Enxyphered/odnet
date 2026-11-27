@@ -1,7 +1,6 @@
 package odnetlib
 
 import "core:os"
-import "core:strings"
 import "core:testing"
 
 @(test)
@@ -27,17 +26,32 @@ test_clean_relative_path_security :: proc(t: ^testing.T) {
 
 	_, ok_drive := clean_relative_path("C:/secret.txt")
 	testing.expect(t, !ok_drive, "Expected drive letter to be rejected")
+
+	_, ok_backslash_traversal := clean_relative_path("..\\..\\windows\\system32\\cmd.exe")
+	testing.expect(t, !ok_backslash_traversal, "Expected backslash directory traversal to be rejected")
+
+	_, ok_null := clean_relative_path("css/styles.css\x00.png")
+	testing.expect(t, !ok_null, "Expected null byte in path to be rejected")
+
+	clean_leading, ok_leading := clean_relative_path("/\\css/app.css")
+	testing.expect(t, ok_leading, "Expected leading slashes to be stripped cleanly")
+	testing.expect_value(t, clean_leading, "css/app.css")
 }
 
 @(test)
 test_serve_file_caching_and_304 :: proc(t: ^testing.T) {
 	defer reset_static_cache()
-	test_file := "test_static_file.txt"
-	_ = os.write_entire_file(test_file, transmute([]u8)string("initial content"))
-	defer os.remove(test_file)
+	test_file := "test_static_caching_304.txt"
+	write_err := os.write_entire_file(test_file, transmute([]u8)string("initial content"))
+	testing.expect(t, write_err == nil, "write_entire_file should succeed")
+	if write_err != nil do return
+	defer {
+		rm_err := os.remove(test_file)
+		testing.expect(t, rm_err == nil, "cleanup should remove test file")
+	}
 
 	// 1. Initial request -> 200 OK with ETag, Last-Modified, Cache-Control
-	req := Request{method = .GET, path = "/test_static_file.txt"}
+	req := Request{method = .GET, path = "/test_static_caching_304.txt"}
 	res: Response
 	ok := serve_file(&req, &res, test_file)
 	testing.expect(t, ok, "serve_file should succeed")
@@ -60,7 +74,7 @@ test_serve_file_caching_and_304 :: proc(t: ^testing.T) {
 	testing.expect(t, has_cache_ctrl, "Expected Cache-Control header")
 
 	// 2. Conditional request with matching If-None-Match -> 304 Not Modified
-	req_cached := Request{method = .GET, path = "/test_static_file.txt"}
+	req_cached := Request{method = .GET, path = "/test_static_caching_304.txt"}
 	req_cached.headers[0] = Header{name = "If-None-Match", value = etag}
 	req_cached.num_headers = 1
 	res_cached: Response
@@ -70,8 +84,19 @@ test_serve_file_caching_and_304 :: proc(t: ^testing.T) {
 	testing.expect_value(t, res_cached.status, Status_Code.Not_Modified)
 	testing.expect(t, res_cached.body == nil, "304 body should be empty")
 
+	// 2b. Conditional request with If-None-Match: "*" -> 304 Not Modified
+	req_wildcard := Request{method = .GET, path = "/test_static_caching_304.txt"}
+	req_wildcard.headers[0] = Header{name = "If-None-Match", value = "*"}
+	req_wildcard.num_headers = 1
+	res_wildcard: Response
+
+	ok_wildcard := serve_file(&req_wildcard, &res_wildcard, test_file)
+	testing.expect(t, ok_wildcard, "serve_file should succeed for If-None-Match: *")
+	testing.expect_value(t, res_wildcard.status, Status_Code.Not_Modified)
+	testing.expect(t, res_wildcard.body == nil, "304 body should be empty for wildcard")
+
 	// 3. Conditional request with matching If-Modified-Since -> 304 Not Modified
-	req_ims := Request{method = .GET, path = "/test_static_file.txt"}
+	req_ims := Request{method = .GET, path = "/test_static_caching_304.txt"}
 	req_ims.headers[0] = Header{name = "If-Modified-Since", value = last_mod}
 	req_ims.num_headers = 1
 	res_ims: Response
@@ -81,9 +106,11 @@ test_serve_file_caching_and_304 :: proc(t: ^testing.T) {
 	testing.expect_value(t, res_ims.status, Status_Code.Not_Modified)
 
 	// 4. File updated on disk -> server detects change and serves new 200 OK
-	_ = os.write_entire_file(test_file, transmute([]u8)string("updated content v2"))
+	update_err := os.write_entire_file(test_file, transmute([]u8)string("updated content v2"))
+	testing.expect(t, update_err == nil, "updated write_entire_file should succeed")
+	if update_err != nil do return
 
-	req_after_update := Request{method = .GET, path = "/test_static_file.txt"}
+	req_after_update := Request{method = .GET, path = "/test_static_caching_304.txt"}
 	req_after_update.headers[0] = Header{name = "If-None-Match", value = etag} // sends OLD etag
 	req_after_update.num_headers = 1
 	res_after_update: Response
@@ -97,9 +124,11 @@ test_serve_file_caching_and_304 :: proc(t: ^testing.T) {
 @(test)
 test_in_memory_static_caching :: proc(t: ^testing.T) {
 	defer reset_static_cache()
-	test_file := "test_memory_cached.css"
-	_ = os.write_entire_file(test_file, transmute([]u8)string(".btn { color: red; }"))
-	defer os.remove(test_file)
+	test_file := "test_static_memory_cached.css"
+	write_err := os.write_entire_file(test_file, transmute([]u8)string(".btn { color: red; }"))
+	testing.expect(t, write_err == nil, "write_entire_file should succeed")
+	if write_err != nil do return
+	defer { _ = os.remove(test_file) }
 
 	opts := DEFAULT_STATIC_OPTIONS
 	opts.in_memory = true
@@ -109,13 +138,115 @@ test_in_memory_static_caching :: proc(t: ^testing.T) {
 	testing.expect(t, ok_preload, "static_cache_preload_file should succeed")
 
 	// Even if file is deleted from disk, in_memory mode serves directly from RAM!
-	_ = os.remove(test_file)
+	rm_err := os.remove(test_file)
+	testing.expect(t, rm_err == nil, "os.remove should succeed")
 
-	req := Request{method = .GET, path = "/test_memory_cached.css"}
+	req := Request{method = .GET, path = "/test_static_memory_cached.css"}
 	res: Response
 	ok_serve := serve_file(&req, &res, test_file, opts)
 	testing.expect(t, ok_serve, "serve_file should succeed from in-memory cache even without file on disk")
 	testing.expect_value(t, res.status, Status_Code.OK)
 	testing.expect_value(t, string(res.body), ".btn { color: red; }")
 	testing.expect_value(t, res.content_type, "text/css; charset=utf-8")
+
+	// Extract ETag and verify in_memory 304 Not Modified
+	etag := ""
+	for i in 0 ..< res.num_headers {
+		if res.headers[i].name == "ETag" {
+			etag = res.headers[i].value
+			break
+		}
+	}
+	testing.expect(t, len(etag) > 0, "Expected ETag header from in-memory response")
+
+	req_304 := Request{method = .GET, path = "/test_static_memory_cached.css"}
+	req_304.headers[0] = Header{name = "If-None-Match", value = etag}
+	req_304.num_headers = 1
+	res_304: Response
+	ok_304 := serve_file(&req_304, &res_304, test_file, opts)
+	testing.expect(t, ok_304, "serve_file in_memory should succeed for 304")
+	testing.expect_value(t, res_304.status, Status_Code.Not_Modified)
+	testing.expect(t, res_304.body == nil, "in_memory 304 body should be nil")
+}
+
+@(test)
+test_serve_file_head_and_missing :: proc(t: ^testing.T) {
+	defer reset_static_cache()
+
+	// Missing file returns false
+	req_missing := Request{method = .GET, path = "/nonexistent_static_file_xyz.txt"}
+	res_missing: Response
+	ok_missing := serve_file(&req_missing, &res_missing, "nonexistent_static_file_xyz.txt")
+	testing.expect(t, !ok_missing, "serve_file should return false for missing file")
+
+	// HEAD request returns 200 OK with nil body and proper content_type/cache headers
+	test_file := "test_static_head.txt"
+	write_err := os.write_entire_file(test_file, transmute([]u8)string("head payload"))
+	testing.expect(t, write_err == nil, "write_entire_file should succeed")
+	if write_err != nil do return
+	defer {
+		rm_err := os.remove(test_file)
+		testing.expect(t, rm_err == nil, "cleanup should remove head test file")
+	}
+
+	req_head := Request{method = .HEAD, path = "/test_static_head.txt"}
+	res_head: Response
+	ok_head := serve_file(&req_head, &res_head, test_file)
+	testing.expect(t, ok_head, "serve_file should succeed for HEAD")
+	testing.expect_value(t, res_head.status, Status_Code.OK)
+	testing.expect(t, res_head.body == nil, "HEAD response body should be nil")
+	testing.expect_value(t, res_head.content_type, "text/plain; charset=utf-8")
+
+	has_etag := false
+	for i in 0 ..< res_head.num_headers {
+		if res_head.headers[i].name == "ETag" {
+			has_etag = true
+			break
+		}
+	}
+	testing.expect(t, has_etag, "HEAD response should include ETag header")
+}
+
+@(test)
+test_serve_file_directory_index :: proc(t: ^testing.T) {
+	defer reset_static_cache()
+
+	test_dir := "test_static_index_dir"
+	index_file := "test_static_index_dir/index.html"
+
+	mk_err := os.make_directory(test_dir)
+	testing.expect(t, mk_err == nil, "make_directory should succeed")
+	if mk_err != nil do return
+	defer {
+		_ = os.remove(index_file)
+		rm_dir_err := os.remove(test_dir)
+		testing.expect(t, rm_dir_err == nil, "cleanup should remove test directory")
+	}
+
+	write_err := os.write_entire_file(index_file, transmute([]u8)string("<h1>Index</h1>"))
+	testing.expect(t, write_err == nil, "write_entire_file for index.html should succeed")
+	if write_err != nil do return
+
+	// 1. Default index_file ("index.html") resolves directory to index.html
+	req := Request{method = .GET, path = "/"}
+	res: Response
+	ok := serve_file(&req, &res, test_dir)
+	testing.expect(t, ok, "serve_file should resolve directory index.html")
+	testing.expect_value(t, res.status, Status_Code.OK)
+	testing.expect_value(t, string(res.body), "<h1>Index</h1>")
+	testing.expect_value(t, res.content_type, "text/html; charset=utf-8")
+
+	// 2. Empty index_file disables directory resolution
+	opts_no_index := DEFAULT_STATIC_OPTIONS
+	opts_no_index.index_file = ""
+	res_no_index: Response
+	ok_no_index := serve_file(&req, &res_no_index, test_dir, opts_no_index)
+	testing.expect(t, !ok_no_index, "serve_file should return false when index_file is empty")
+
+	// 3. Missing custom index_file returns false
+	opts_missing_index := DEFAULT_STATIC_OPTIONS
+	opts_missing_index.index_file = "missing.html"
+	res_missing_index: Response
+	ok_missing_index := serve_file(&req, &res_missing_index, test_dir, opts_missing_index)
+	testing.expect(t, !ok_missing_index, "serve_file should return false when custom index_file does not exist")
 }
