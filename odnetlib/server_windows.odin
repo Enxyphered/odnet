@@ -112,7 +112,7 @@ win_acquire_connection :: proc(engine: ^Windows_Engine) -> ^Connection {
 
 	conn := &engine.pool.connections[idx]
 	connection_reset_slot(conn)
-	conn.state = .Accepted
+	sync.atomic_store(&conn.state, Connection_State.Accepted)
 	return conn
 }
 
@@ -174,6 +174,10 @@ win_post_read :: proc(engine: ^Windows_Engine, conn: ^Connection, ctx: ^Overlapp
 	flags: win.DWORD = 0
 	bytes_recvd: win.DWORD = 0
 
+	// Set state before WSARecv so another IOCP worker cannot observe the completion before state becomes .Reading.
+	prev_state := sync.atomic_load(&conn.state)
+	sync.atomic_store(&conn.state, Connection_State.Reading)
+
 	res := win.WSARecv(
 		ctx.socket,
 		&ctx.wsa_buf,
@@ -187,10 +191,10 @@ win_post_read :: proc(engine: ^Windows_Engine, conn: ^Connection, ctx: ^Overlapp
 	if res != 0 {
 		err := win.WSAGetLastError()
 		if err != win.c_int(win.ERROR_IO_PENDING) {
+			sync.atomic_store(&conn.state, prev_state)
 			return false
 		}
 	}
-	conn.state = .Reading
 	return true
 }
 
@@ -206,6 +210,10 @@ win_post_write :: proc(engine: ^Windows_Engine, conn: ^Connection, ctx: ^Overlap
 
 	bytes_sent: win.DWORD = 0
 
+	// Set state before WSASend so another IOCP worker cannot observe the completion before state becomes .Writing.
+	prev_state := sync.atomic_load(&conn.state)
+	sync.atomic_store(&conn.state, Connection_State.Writing)
+
 	res := win.WSASend(
 		ctx.socket,
 		&ctx.wsa_buf,
@@ -219,10 +227,10 @@ win_post_write :: proc(engine: ^Windows_Engine, conn: ^Connection, ctx: ^Overlap
 	if res != 0 {
 		err := win.WSAGetLastError()
 		if err != win.c_int(win.ERROR_IO_PENDING) {
+			sync.atomic_store(&conn.state, prev_state)
 			return false
 		}
 	}
-	conn.state = .Writing
 	return true
 }
 
@@ -361,7 +369,7 @@ win_worker_loop :: proc(data: rawptr) {
 			case .Read:
 				if ctx.conn_id < 0 || ctx.conn_id >= len(engine.pool.connections) do continue
 				conn := &engine.pool.connections[ctx.conn_id]
-				if conn.state == .Free do continue
+				if sync.atomic_load(&conn.state) == .Free do continue
 				conn.recv_len += bytes
 				stats_add_bytes_recv(&engine.server.stats, bytes)
 				win_process_recv_buffer(engine, conn)
@@ -369,7 +377,7 @@ win_worker_loop :: proc(data: rawptr) {
 			case .Write:
 				if ctx.conn_id < 0 || ctx.conn_id >= len(engine.pool.connections) do continue
 				conn := &engine.pool.connections[ctx.conn_id]
-				if conn.state == .Free do continue
+				if sync.atomic_load(&conn.state) == .Free do continue
 				conn.send_pos += bytes
 				stats_add_bytes_sent(&engine.server.stats, bytes)
 
