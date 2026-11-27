@@ -8,6 +8,7 @@ Server :: struct {
 	router:        Router,
 	stats:         Server_Stats,
 	platform_data: rawptr,
+	platform_lock: sync.Mutex,
 	running:       bool,
 }
 
@@ -17,6 +18,7 @@ server_init :: proc(s: ^Server, cfg: Config = DEFAULT_CONFIG) {
 	router_init(&s.router)
 	s.stats = {}
 	s.platform_data = nil
+	s.platform_lock = {}
 	sync.atomic_store(&s.running, false)
 }
 

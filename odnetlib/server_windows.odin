@@ -2,6 +2,7 @@
 package odnetlib
 
 import "core:fmt"
+import "core:mem"
 import "core:sync"
 import "core:thread"
 import win "core:sys/windows"
@@ -63,6 +64,8 @@ Windows_Engine :: struct {
 	workers:         [dynamic]^thread.Thread,
 	lock:            sync.Mutex,
 	lifecycle:       Win_Lifecycle_State,
+	ref_count:       int,
+	allocator:       mem.Allocator,
 }
 
 context_reset :: proc(ctx: ^Overlapped_Context, op: Op_Type, sock: win.SOCKET, conn_id: int) {
@@ -429,6 +432,11 @@ win_worker_loop :: proc(data: rawptr) {
 win_cleanup_engine :: proc(engine: ^Windows_Engine) {
 	if engine == nil do return
 
+	alloc := engine.allocator
+	if alloc.procedure != nil {
+		context.allocator = alloc
+	}
+
 	if engine.listen_socket != 0 && engine.listen_socket != win.INVALID_SOCKET {
 		win.closesocket(engine.listen_socket)
 		engine.listen_socket = win.INVALID_SOCKET
@@ -484,13 +492,37 @@ win_cleanup_engine :: proc(engine: ^Windows_Engine) {
 	win.WSACleanup()
 }
 
+win_retain_engine :: proc(server: ^Server) -> ^Windows_Engine {
+	if server == nil do return nil
+	sync.lock(&server.platform_lock)
+	defer sync.unlock(&server.platform_lock)
+
+	engine := cast(^Windows_Engine)sync.atomic_load(&server.platform_data)
+	if engine == nil do return nil
+	sync.atomic_add(&engine.ref_count, 1)
+	return engine
+}
+
+win_release_engine :: proc(engine: ^Windows_Engine) {
+	if engine == nil do return
+	if sync.atomic_sub(&engine.ref_count, 1) == 1 {
+		win_cleanup_engine(engine)
+	}
+}
+
 win_detach_and_cleanup :: proc(server: ^Server, engine: ^Windows_Engine) {
 	sync.lock(&engine.lock)
 	sync.atomic_store(&server.running, false)
-	sync.atomic_store(&server.platform_data, nil)
 	sync.atomic_store(&engine.lifecycle, Win_Lifecycle_State.Stopped)
 	sync.unlock(&engine.lock)
-	win_cleanup_engine(engine)
+
+	sync.lock(&server.platform_lock)
+	if sync.atomic_load(&server.platform_data) == rawptr(engine) {
+		sync.atomic_store(&server.platform_data, nil)
+	}
+	sync.unlock(&server.platform_lock)
+
+	win_release_engine(engine)
 }
 
 start_windows_server :: proc(server: ^Server) {
@@ -504,8 +536,13 @@ start_windows_server :: proc(server: ^Server) {
 	engine := new(Windows_Engine)
 	engine.server = server
 	engine.listen_socket = win.INVALID_SOCKET
+	engine.allocator = context.allocator
 	sync.atomic_store(&engine.lifecycle, Win_Lifecycle_State.Starting)
+	sync.atomic_store(&engine.ref_count, 1)
+
+	sync.lock(&server.platform_lock)
 	sync.atomic_store(&server.platform_data, rawptr(engine))
+	sync.unlock(&server.platform_lock)
 
 	engine.iocp = win.CreateIoCompletionPort(win.INVALID_HANDLE_VALUE, nil, 0, 0)
 	if engine.iocp == nil {
@@ -630,8 +667,9 @@ start_windows_server :: proc(server: ^Server) {
 
 stop_windows_server :: proc(server: ^Server) {
 	if server == nil do return
-	engine := cast(^Windows_Engine)sync.atomic_load(&server.platform_data)
+	engine := win_retain_engine(server)
 	if engine == nil do return
+	defer win_release_engine(engine)
 
 	sync.lock(&engine.lock)
 	defer sync.unlock(&engine.lock)
