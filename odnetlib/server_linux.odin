@@ -316,7 +316,9 @@ lin_worker_reactor_proc :: proc(data: rawptr) {
 		nfds, err := linux.epoll_wait(worker.epfd, raw_data(&events), i32(len(events)), -1)
 		if err != .NONE {
 			if !sync.atomic_load(&worker.running) || !sync.atomic_load(&engine.server.running) do break
-			continue
+			if err == .EINTR do continue
+			fmt.eprintf("[odnetlib:linux] epoll_wait failed for worker %d: %v\n", worker.id, err)
+			break
 		}
 
 		for i in 0..<int(nfds) {
