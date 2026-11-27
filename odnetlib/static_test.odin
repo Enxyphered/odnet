@@ -1,7 +1,12 @@
 package odnetlib
 
+import "core:fmt"
 import "core:os"
+import "core:strings"
+import "core:sync"
 import "core:testing"
+
+test_static_cache_mutex: sync.Mutex
 
 @(test)
 test_mime_lookup :: proc(t: ^testing.T) {
@@ -40,6 +45,7 @@ test_clean_relative_path_security :: proc(t: ^testing.T) {
 
 @(test)
 test_serve_file_caching_and_304 :: proc(t: ^testing.T) {
+	sync.guard(&test_static_cache_mutex)
 	defer reset_static_cache()
 	test_file := "test_static_caching_304.txt"
 	write_err := os.write_entire_file(test_file, transmute([]u8)string("initial content"))
@@ -123,6 +129,7 @@ test_serve_file_caching_and_304 :: proc(t: ^testing.T) {
 
 @(test)
 test_in_memory_static_caching :: proc(t: ^testing.T) {
+	sync.guard(&test_static_cache_mutex)
 	defer reset_static_cache()
 	test_file := "test_static_memory_cached.css"
 	write_err := os.write_entire_file(test_file, transmute([]u8)string(".btn { color: red; }"))
@@ -171,6 +178,7 @@ test_in_memory_static_caching :: proc(t: ^testing.T) {
 
 @(test)
 test_serve_file_head_and_missing :: proc(t: ^testing.T) {
+	sync.guard(&test_static_cache_mutex)
 	defer reset_static_cache()
 
 	// Missing file returns false
@@ -209,6 +217,7 @@ test_serve_file_head_and_missing :: proc(t: ^testing.T) {
 
 @(test)
 test_serve_file_directory_index :: proc(t: ^testing.T) {
+	sync.guard(&test_static_cache_mutex)
 	defer reset_static_cache()
 
 	test_dir := "test_static_index_dir"
@@ -249,4 +258,88 @@ test_serve_file_directory_index :: proc(t: ^testing.T) {
 	res_missing_index: Response
 	ok_missing_index := serve_file(&req, &res_missing_index, test_dir, opts_missing_index)
 	testing.expect(t, !ok_missing_index, "serve_file should return false when custom index_file does not exist")
+}
+
+@(test)
+test_static_cache_in_memory_eviction_protection :: proc(t: ^testing.T) {
+	sync.guard(&test_static_cache_mutex)
+	defer reset_static_cache()
+
+	// Fill MAX_CACHED_FILES - 1 slots with in_memory = true and 1 slot with in_memory = false
+	sync.rw_mutex_lock(&global_static_cache.rw_lock)
+	for i in 0 ..< MAX_CACHED_FILES - 1 {
+		idx := static_cache_alloc_slot()
+		testing.expect_value(t, idx, i)
+		global_static_cache.files[idx] = Cached_File{
+			path      = fmt.aprintf("in_mem_%d.txt", i),
+			in_memory = true,
+			valid     = true,
+		}
+	}
+	evictable_idx := static_cache_alloc_slot()
+	testing.expect_value(t, evictable_idx, MAX_CACHED_FILES - 1)
+	global_static_cache.files[evictable_idx] = Cached_File{
+		path      = strings.clone("evictable.txt"),
+		in_memory = false,
+		valid     = true,
+	}
+
+	// Subsequent allocations must skip all in_memory slots and only return evictable_idx
+	for _ in 0 ..< 5 {
+		got := static_cache_alloc_slot()
+		testing.expect_value(t, got, evictable_idx)
+	}
+
+	// Mark the last slot as in_memory too -> alloc must return -1
+	global_static_cache.files[evictable_idx].in_memory = true
+	testing.expect_value(t, static_cache_alloc_slot(), -1)
+	sync.rw_mutex_unlock(&global_static_cache.rw_lock)
+
+	// serve_file must fall back to uncached serving without evicting any in_memory slot
+	test_file := "test_static_uncached_fallback.txt"
+	write_err := os.write_entire_file(test_file, transmute([]u8)string("uncached fallback"))
+	testing.expect(t, write_err == nil, "write_entire_file should succeed")
+	if write_err != nil do return
+	defer { _ = os.remove(test_file) }
+
+	req := Request{method = .GET, path = "/test_static_uncached_fallback.txt"}
+	res: Response
+	ok := serve_file(&req, &res, test_file)
+	testing.expect(t, ok, "serve_file should succeed via uncached fallback when all slots are in_memory")
+	testing.expect_value(t, res.status, Status_Code.OK)
+	testing.expect_value(t, string(res.body), "uncached fallback")
+
+	// Verify all MAX_CACHED_FILES slots are still in_memory
+	sync.rw_mutex_shared_lock(&global_static_cache.rw_lock)
+	for i in 0 ..< MAX_CACHED_FILES {
+		testing.expect(t, global_static_cache.files[i].in_memory, "in_memory slot must not be evicted")
+	}
+	sync.rw_mutex_shared_unlock(&global_static_cache.rw_lock)
+}
+
+@(test)
+test_static_cache_preload_dir_preserves_temp_allocator :: proc(t: ^testing.T) {
+	sync.guard(&test_static_cache_mutex)
+	defer reset_static_cache()
+
+	test_dir := "test_preload_temp_guard_dir"
+	test_file := "test_preload_temp_guard_dir/sample.txt"
+	mk_err := os.make_directory(test_dir)
+	testing.expect(t, mk_err == nil, "make_directory should succeed")
+	if mk_err != nil do return
+	defer {
+		_ = os.remove(test_file)
+		_ = os.remove(test_dir)
+	}
+
+	write_err := os.write_entire_file(test_file, transmute([]u8)string("preload data"))
+	testing.expect(t, write_err == nil, "write_entire_file should succeed")
+	if write_err != nil do return
+
+	caller_temp := fmt.tprintf("caller-temp-%d", 42)
+	static_cache_preload_dir(test_dir)
+
+	// Allocate another temp string; if free_all had run, caller_temp's backing memory would be overwritten
+	_ = fmt.tprintf("overwrite-check-%d", 999999)
+	testing.expect_value(t, caller_temp, "caller-temp-42")
 }

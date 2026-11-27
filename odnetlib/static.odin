@@ -1,5 +1,6 @@
 package odnetlib
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
@@ -101,53 +102,59 @@ clean_relative_path :: proc(rel: string) -> (string, bool) {
 	return s, true
 }
 
-// Allocate or round-robin evict a cache slot (caller must hold write lock)
+// Find cache slot index by normalized path (caller must hold shared or write lock)
+static_cache_find_slot :: proc(norm_target: string) -> int {
+	for i in 0 ..< global_static_cache.num_files {
+		if global_static_cache.files[i].path == norm_target {
+			return i
+		}
+	}
+	return -1
+}
+
+// Check whether a cached entry needs to be reloaded from disk
+static_cache_entry_is_dirty :: proc(entry: ^Cached_File, fi: os.File_Info) -> bool {
+	return !entry.valid ||
+		entry.size != fi.size ||
+		time.diff(entry.mod_time, fi.modification_time) != 0 ||
+		entry.cache_version < global_static_cache.version
+}
+
+// Allocate or round-robin evict a non-in-memory cache slot (caller must hold write lock).
+// Returns -1 if all slots are occupied by in_memory entries.
 static_cache_alloc_slot :: proc() -> int {
 	if global_static_cache.num_files < MAX_CACHED_FILES {
 		idx := global_static_cache.num_files
 		global_static_cache.num_files += 1
 		return idx
 	}
-	idx := global_static_cache.next_evict_idx
-	global_static_cache.next_evict_idx = (global_static_cache.next_evict_idx + 1) % MAX_CACHED_FILES
-	return idx
+	for _ in 0 ..< MAX_CACHED_FILES {
+		idx := global_static_cache.next_evict_idx
+		global_static_cache.next_evict_idx = (global_static_cache.next_evict_idx + 1) % MAX_CACHED_FILES
+		if !global_static_cache.files[idx].in_memory {
+			return idx
+		}
+	}
+	return -1
 }
 
-// Internal helper to load/update a file into the static cache (caller must hold write lock)
-static_cache_load_file_internal :: proc(file_path: string, in_mem: bool) -> bool {
-	norm_target := normalize_static_path(file_path)
-
-	fi, stat_err := os.stat(file_path, context.temp_allocator)
-	if stat_err != nil {
-		return false
-	}
-	if fi.type == .Directory do return false
-
-	data, read_err := os.read_entire_file(file_path, context.allocator)
-	if read_err != nil {
-		return false
-	}
-
-	content_type := mime_lookup(file_path)
+// Populate a cache slot with file contents and metadata (caller must hold write lock).
+// Takes ownership of `data`.
+static_cache_populate_entry :: proc(
+	entry: ^Cached_File,
+	norm_target: string,
+	target_path: string,
+	data: []u8,
+	fi: os.File_Info,
+	in_mem: bool,
+) {
+	content_type := mime_lookup(target_path)
 	etag := fmt.aprintf("\"%x-%x\"", fi.size, time.to_unix_nanoseconds(fi.modification_time))
 
 	date_buf: [32]u8
 	last_mod := format_http_date_time(fi.modification_time, date_buf[:])
 	last_mod_str := strings.clone(last_mod)
 
-	cached_idx := -1
-	for i in 0 ..< global_static_cache.num_files {
-		if global_static_cache.files[i].path == norm_target {
-			cached_idx = i
-			break
-		}
-	}
-
-	if cached_idx < 0 {
-		cached_idx = static_cache_alloc_slot()
-	}
-
-	entry := &global_static_cache.files[cached_idx]
 	if entry.content != nil do delete(entry.content)
 	if len(entry.path) > 0 do delete(entry.path)
 	if len(entry.etag) > 0 do delete(entry.etag)
@@ -163,6 +170,32 @@ static_cache_load_file_internal :: proc(file_path: string, in_mem: bool) -> bool
 	entry.cache_version = global_static_cache.version
 	entry.valid = true
 	entry.in_memory = in_mem
+}
+
+// Internal helper to load/update a file into the static cache (caller must hold write lock)
+static_cache_load_file_internal :: proc(file_path: string, in_mem: bool) -> bool {
+	norm_target := normalize_static_path(file_path)
+
+	fi, stat_err := os.stat(file_path, context.temp_allocator)
+	if stat_err != nil || fi.type == .Directory {
+		return false
+	}
+
+	data, read_err := os.read_entire_file(file_path, context.allocator)
+	if read_err != nil {
+		return false
+	}
+
+	cached_idx := static_cache_find_slot(norm_target)
+	if cached_idx < 0 {
+		cached_idx = static_cache_alloc_slot()
+	}
+	if cached_idx < 0 {
+		delete(data)
+		return false
+	}
+
+	static_cache_populate_entry(&global_static_cache.files[cached_idx], norm_target, file_path, data, fi, in_mem)
 	return true
 }
 
@@ -189,8 +222,8 @@ static_cache_preload_dir :: proc(fs_dir: string) {
 		}
 		if info.type == .Directory do continue
 
+		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		static_cache_load_file_internal(info.fullpath, true)
-		free_all(context.temp_allocator)
 	}
 }
 
@@ -258,14 +291,7 @@ serve_file :: proc(req: ^Request, res: ^Response, file_path: string, options := 
 	// 1. FAST PATH: If in_memory is enabled, check in-memory cache with concurrent shared reader lock (zero disk I/O)
 	if options.in_memory {
 		sync.rw_mutex_shared_lock(&global_static_cache.rw_lock)
-		cached_idx := -1
-		for i in 0 ..< global_static_cache.num_files {
-			if global_static_cache.files[i].path == norm_target {
-				cached_idx = i
-				break
-			}
-		}
-
+		cached_idx := static_cache_find_slot(norm_target)
 		if cached_idx >= 0 && global_static_cache.files[cached_idx].valid {
 			ok := serve_cached_entry(req, res, &global_static_cache.files[cached_idx], options)
 			sync.rw_mutex_shared_unlock(&global_static_cache.rw_lock)
@@ -280,64 +306,54 @@ serve_file :: proc(req: ^Request, res: ^Response, file_path: string, options := 
 		return false
 	}
 
+	// Check cache under shared reader lock first to avoid disk read and exclusive lock on cache hit
+	sync.rw_mutex_shared_lock(&global_static_cache.rw_lock)
+	if cached_idx := static_cache_find_slot(norm_target); cached_idx >= 0 {
+		entry := &global_static_cache.files[cached_idx]
+		if !static_cache_entry_is_dirty(entry, fi) {
+			ok := serve_cached_entry(req, res, entry, options)
+			sync.rw_mutex_shared_unlock(&global_static_cache.rw_lock)
+			return ok
+		}
+	}
+	sync.rw_mutex_shared_unlock(&global_static_cache.rw_lock)
+
+	// Read file into memory outside any lock so disk I/O does not block concurrent readers/writers
+	data, read_err := os.read_entire_file(target_path, context.allocator)
+	if read_err != nil {
+		return false
+	}
+
 	sync.rw_mutex_lock(&global_static_cache.rw_lock)
 	defer sync.rw_mutex_unlock(&global_static_cache.rw_lock)
 
-	cached_idx := -1
-	for i in 0 ..< global_static_cache.num_files {
-		if global_static_cache.files[i].path == norm_target {
-			cached_idx = i
-			break
-		}
+	// Re-check if another thread populated/updated this slot while we were reading from disk
+	cached_idx := static_cache_find_slot(norm_target)
+	if cached_idx >= 0 && !static_cache_entry_is_dirty(&global_static_cache.files[cached_idx], fi) {
+		delete(data)
+		return serve_cached_entry(req, res, &global_static_cache.files[cached_idx], options)
 	}
 
-	is_dirty := false
-	if cached_idx >= 0 {
-		entry := &global_static_cache.files[cached_idx]
-		if !entry.valid || entry.size != fi.size || time.diff(entry.mod_time, fi.modification_time) != 0 || entry.cache_version < global_static_cache.version {
-			is_dirty = true
-		}
-	} else {
-		is_dirty = true
+	if cached_idx < 0 {
+		cached_idx = static_cache_alloc_slot()
 	}
 
-	if is_dirty {
-		data, read_err := os.read_entire_file(target_path, context.allocator)
-		if read_err != nil {
-			return false
-		}
-
-		content_type := mime_lookup(target_path)
-		etag := fmt.aprintf("\"%x-%x\"", fi.size, time.to_unix_nanoseconds(fi.modification_time))
-
+	if cached_idx < 0 {
+		// All cache slots are pinned as in_memory; serve uncached without evicting preloaded entries
+		defer delete(data)
 		date_buf: [32]u8
-		last_mod := format_http_date_time(fi.modification_time, date_buf[:])
-		last_mod_str := strings.clone(last_mod)
-
-		if cached_idx < 0 {
-			cached_idx = static_cache_alloc_slot()
+		tmp_entry := Cached_File{
+			content      = data,
+			content_type = mime_lookup(target_path),
+			etag         = fmt.tprintf("\"%x-%x\"", fi.size, time.to_unix_nanoseconds(fi.modification_time)),
+			last_mod_str = format_http_date_time(fi.modification_time, date_buf[:]),
+			size         = fi.size,
 		}
-
-		entry := &global_static_cache.files[cached_idx]
-		if entry.content != nil do delete(entry.content)
-		if len(entry.path) > 0 do delete(entry.path)
-		if len(entry.etag) > 0 do delete(entry.etag)
-		if len(entry.last_mod_str) > 0 do delete(entry.last_mod_str)
-
-		entry.path = strings.clone(norm_target)
-		entry.content = data
-		entry.content_type = content_type
-		entry.etag = etag
-		entry.last_mod_str = last_mod_str
-		entry.mod_time = fi.modification_time
-		entry.size = fi.size
-		entry.cache_version = global_static_cache.version
-		entry.valid = true
-		entry.in_memory = options.in_memory
+		return serve_cached_entry(req, res, &tmp_entry, options)
 	}
 
-	entry := &global_static_cache.files[cached_idx]
-	return serve_cached_entry(req, res, entry, options)
+	static_cache_populate_entry(&global_static_cache.files[cached_idx], norm_target, target_path, data, fi, options.in_memory)
+	return serve_cached_entry(req, res, &global_static_cache.files[cached_idx], options)
 }
 
 // Register a static mount on Router
