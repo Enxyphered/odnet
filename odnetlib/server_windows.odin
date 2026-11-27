@@ -656,7 +656,7 @@ start_windows_server :: proc(server: ^Server) {
 	}
 
 	sync.lock(&engine.lock)
-	if sync.atomic_load(&engine.lifecycle) == .Stopping {
+	if sync.atomic_load(&engine.lifecycle) == .Stopping || sync.atomic_load(&server.state) == .Stopping {
 		sync.unlock(&engine.lock)
 		win.closesocket(listen_sock)
 		win_detach_and_cleanup(server, engine)
@@ -735,7 +735,8 @@ start_windows_server :: proc(server: ^Server) {
 	fmt.printf("[odnetlib:win] Pre-posted %d AcceptEx sockets in kernel queue\n", posted_accepts)
 
 	sync.lock(&engine.lock)
-	if sync.atomic_load(&engine.lifecycle) == .Stopping {
+	_, ok := sync.atomic_compare_exchange_strong(&server.state, Server_State.Starting, Server_State.Running)
+	if !ok || sync.atomic_load(&engine.lifecycle) == .Stopping {
 		sync.unlock(&engine.lock)
 		win_detach_and_cleanup(server, engine)
 		return

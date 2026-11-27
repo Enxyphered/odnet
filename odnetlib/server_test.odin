@@ -106,3 +106,36 @@ test_server_not_found_and_running_guards :: proc(t: ^testing.T) {
 	server_stop(&s)
 	testing.expect(t, !sync.atomic_load(&s.running), "Expected running to remain false on second server_stop")
 }
+
+@(test)
+test_server_startup_state_guards_and_stop_during_startup :: proc(t: ^testing.T) {
+	s: Server
+	server_init(&s)
+	testing.expect_value(t, sync.atomic_load(&s.state), Server_State.Stopped)
+
+	// Simulate startup in progress before s.running becomes true
+	sync.atomic_store(&s.state, Server_State.Starting)
+	testing.expect(t, !server_get(&s, "/during-start", dummy_handler), "server_get during startup should return false")
+	testing.expect_value(t, s.router.num_routes, 0)
+
+	server_not_found(&s, dummy_handler)
+	testing.expect(t, s.router.not_found == default_not_found, "server_not_found during startup should be ignored")
+
+	// Concurrent server_start during startup must return immediately without mutating state
+	server_start(&s)
+	testing.expect_value(t, sync.atomic_load(&s.state), Server_State.Starting)
+
+	// server_stop during startup must record Stopping instead of dropping the signal
+	server_stop(&s)
+	testing.expect_value(t, sync.atomic_load(&s.state), Server_State.Stopping)
+	testing.expect(t, !sync.atomic_load(&s.running), "Expected running to remain false")
+
+	// Route mutations and server_start while Stopping must also be rejected
+	testing.expect(t, !server_post(&s, "/during-stop", dummy_handler), "server_post while stopping should return false")
+	server_start(&s)
+	testing.expect_value(t, sync.atomic_load(&s.state), Server_State.Stopping)
+
+	// Idempotent second server_stop while Stopping
+	server_stop(&s)
+	testing.expect_value(t, sync.atomic_load(&s.state), Server_State.Stopping)
+}

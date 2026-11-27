@@ -521,8 +521,15 @@ start_linux_server :: proc(server: ^Server) {
 		return
 	}
 
-	sync.atomic_store(&server.running, true)
 	sync.atomic_store(&server.platform_data, rawptr(engine))
+	sync.atomic_store(&server.running, true)
+	_, ok := sync.atomic_compare_exchange_strong(&server.state, Server_State.Starting, Server_State.Running)
+	if !ok {
+		sync.atomic_store(&server.running, false)
+		sync.atomic_store(&server.platform_data, rawptr(nil))
+		lin_destroy_engine(server, engine)
+		return
+	}
 	for i in 0..<len(engine.worker_states) {
 		t := thread.create_and_start_with_data(&engine.worker_states[i], lin_worker_reactor_proc)
 		append(&engine.workers, t)
