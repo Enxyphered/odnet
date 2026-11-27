@@ -3,6 +3,7 @@ package odnetlib
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -44,10 +45,11 @@ Cached_File :: struct {
 }
 
 Static_Cache :: struct {
-	files:         [MAX_CACHED_FILES]Cached_File,
-	num_files:     int,
-	version:       u64,
-	rw_lock:       sync.RW_Mutex,
+	files:          [MAX_CACHED_FILES]Cached_File,
+	num_files:      int,
+	next_evict_idx: int,
+	version:        u64,
+	rw_lock:        sync.RW_Mutex,
 }
 
 global_static_cache: Static_Cache
@@ -76,10 +78,6 @@ clean_relative_path :: proc(rel: string) -> (string, bool) {
 		s = s[1:]
 	}
 
-	// Reject directory traversal
-	if strings.contains(s, "..") {
-		return "", false
-	}
 	// Reject Windows volume letters or root slashes
 	if strings.contains(s, ":") {
 		return "", false
@@ -89,7 +87,30 @@ clean_relative_path :: proc(rel: string) -> (string, bool) {
 		return "", false
 	}
 
+	// Reject directory traversal per path segment (allows filenames like v1..2.css)
+	start := 0
+	for i := 0; i <= len(s); i += 1 {
+		if i == len(s) || s[i] == '/' || s[i] == '\\' {
+			if s[start:i] == ".." {
+				return "", false
+			}
+			start = i + 1
+		}
+	}
+
 	return s, true
+}
+
+// Allocate or round-robin evict a cache slot (caller must hold write lock)
+static_cache_alloc_slot :: proc() -> int {
+	if global_static_cache.num_files < MAX_CACHED_FILES {
+		idx := global_static_cache.num_files
+		global_static_cache.num_files += 1
+		return idx
+	}
+	idx := global_static_cache.next_evict_idx
+	global_static_cache.next_evict_idx = (global_static_cache.next_evict_idx + 1) % MAX_CACHED_FILES
+	return idx
 }
 
 // Internal helper to load/update a file into the static cache (caller must hold write lock)
@@ -123,12 +144,7 @@ static_cache_load_file_internal :: proc(file_path: string, in_mem: bool) -> bool
 	}
 
 	if cached_idx < 0 {
-		if global_static_cache.num_files < MAX_CACHED_FILES {
-			cached_idx = global_static_cache.num_files
-			global_static_cache.num_files += 1
-		} else {
-			cached_idx = 0 // LRU / wrap around
-		}
+		cached_idx = static_cache_alloc_slot()
 	}
 
 	entry := &global_static_cache.files[cached_idx]
@@ -174,7 +190,57 @@ static_cache_preload_dir :: proc(fs_dir: string) {
 		if info.type == .Directory do continue
 
 		static_cache_load_file_internal(info.fullpath, true)
+		free_all(context.temp_allocator)
 	}
+}
+
+// Populate response from a cached entry while caller holds global_static_cache.rw_lock
+serve_cached_entry :: proc(req: ^Request, res: ^Response, entry: ^Cached_File, options: Static_Options) -> bool {
+	etag := strings.clone(entry.etag, context.temp_allocator)
+	last_mod_str := strings.clone(entry.last_mod_str, context.temp_allocator)
+
+	response_add_header(res, "ETag", etag)
+	response_add_header(res, "Last-Modified", last_mod_str)
+
+	max_age := max(options.max_age_seconds, 0)
+	cache_val: string
+	if options.immutable {
+		cache_val = fmt.tprintf("public, max-age=%d, immutable", max_age)
+	} else {
+		cache_val = fmt.tprintf("public, max-age=%d", max_age)
+	}
+	response_add_header(res, "Cache-Control", cache_val)
+
+	// HTTP/1.1 Conditional Cache validation (304 Not Modified)
+	// Per RFC 9110 §13.1.3, ignore If-Modified-Since when If-None-Match is present
+	if inm, ok := get_header(req, "If-None-Match"); ok {
+		if inm == etag || inm == "*" {
+			res.status = .Not_Modified
+			res.content_type = entry.content_type
+			res.body = nil
+			return true
+		}
+	} else if ims, ok := get_header(req, "If-Modified-Since"); ok {
+		if ims == last_mod_str {
+			res.status = .Not_Modified
+			res.content_type = entry.content_type
+			res.body = nil
+			return true
+		}
+	}
+
+	if req.method == .HEAD {
+		res.status = .OK
+		res.content_type = entry.content_type
+		res.body = nil
+		response_add_header(res, "Content-Length", fmt.tprintf("%d", entry.size))
+		return true
+	}
+
+	res.status = .OK
+	body := slice.clone(entry.content, context.temp_allocator)
+	response_set_body(res, body, entry.content_type)
+	return true
 }
 
 // Serve a static file from memory cache or disk with full HTTP/1.1 cache headers
@@ -201,59 +267,16 @@ serve_file :: proc(req: ^Request, res: ^Response, file_path: string, options := 
 		}
 
 		if cached_idx >= 0 && global_static_cache.files[cached_idx].valid {
-			entry := &global_static_cache.files[cached_idx]
-
-			response_add_header(res, "ETag", entry.etag)
-			response_add_header(res, "Last-Modified", entry.last_mod_str)
-
-			cache_val: string
-			if options.immutable {
-				cache_val = fmt.tprintf("public, max-age=%d, immutable", options.max_age_seconds)
-			} else {
-				cache_val = fmt.tprintf("public, max-age=%d", options.max_age_seconds)
-			}
-			response_add_header(res, "Cache-Control", cache_val)
-
-			// HTTP/1.1 Conditional Cache validation (304 Not Modified)
-			if inm, ok := get_header(req, "If-None-Match"); ok {
-				if inm == entry.etag || inm == "*" {
-					res.status = .Not_Modified
-					res.content_type = entry.content_type
-					res.body = nil
-					sync.rw_mutex_shared_unlock(&global_static_cache.rw_lock)
-					return true
-				}
-			}
-
-			if ims, ok := get_header(req, "If-Modified-Since"); ok {
-				if ims == entry.last_mod_str {
-					res.status = .Not_Modified
-					res.content_type = entry.content_type
-					res.body = nil
-					sync.rw_mutex_shared_unlock(&global_static_cache.rw_lock)
-					return true
-				}
-			}
-
-			if req.method == .HEAD {
-				res.status = .OK
-				res.content_type = entry.content_type
-				res.body = nil
-				sync.rw_mutex_shared_unlock(&global_static_cache.rw_lock)
-				return true
-			}
-
-			res.status = .OK
-			response_set_body(res, entry.content, entry.content_type)
+			ok := serve_cached_entry(req, res, &global_static_cache.files[cached_idx], options)
 			sync.rw_mutex_shared_unlock(&global_static_cache.rw_lock)
-			return true
+			return ok
 		}
 		sync.rw_mutex_shared_unlock(&global_static_cache.rw_lock)
 	}
 
 	// 2. SLOW PATH: Cache miss or disk-verified mode (options.in_memory == false)
 	fi, stat_err := os.stat(target_path, context.temp_allocator)
-	if stat_err != nil {
+	if stat_err != nil || fi.type == .Directory {
 		return false
 	}
 
@@ -292,12 +315,7 @@ serve_file :: proc(req: ^Request, res: ^Response, file_path: string, options := 
 		last_mod_str := strings.clone(last_mod)
 
 		if cached_idx < 0 {
-			if global_static_cache.num_files < MAX_CACHED_FILES {
-				cached_idx = global_static_cache.num_files
-				global_static_cache.num_files += 1
-			} else {
-				cached_idx = 0 // LRU / wrap around
-			}
+			cached_idx = static_cache_alloc_slot()
 		}
 
 		entry := &global_static_cache.files[cached_idx]
@@ -319,46 +337,7 @@ serve_file :: proc(req: ^Request, res: ^Response, file_path: string, options := 
 	}
 
 	entry := &global_static_cache.files[cached_idx]
-
-	response_add_header(res, "ETag", entry.etag)
-	response_add_header(res, "Last-Modified", entry.last_mod_str)
-
-	cache_val: string
-	if options.immutable {
-		cache_val = fmt.tprintf("public, max-age=%d, immutable", options.max_age_seconds)
-	} else {
-		cache_val = fmt.tprintf("public, max-age=%d", options.max_age_seconds)
-	}
-	response_add_header(res, "Cache-Control", cache_val)
-
-	if inm, ok := get_header(req, "If-None-Match"); ok {
-		if inm == entry.etag || inm == "*" {
-			res.status = .Not_Modified
-			res.content_type = entry.content_type
-			res.body = nil
-			return true
-		}
-	}
-
-	if ims, ok := get_header(req, "If-Modified-Since"); ok {
-		if ims == entry.last_mod_str {
-			res.status = .Not_Modified
-			res.content_type = entry.content_type
-			res.body = nil
-			return true
-		}
-	}
-
-	if req.method == .HEAD {
-		res.status = .OK
-		res.content_type = entry.content_type
-		res.body = nil
-		return true
-	}
-
-	res.status = .OK
-	response_set_body(res, entry.content, entry.content_type)
-	return true
+	return serve_cached_entry(req, res, entry, options)
 }
 
 // Register a static mount on Router
@@ -411,5 +390,6 @@ reset_static_cache :: proc() {
 		entry^ = {}
 	}
 	global_static_cache.num_files = 0
+	global_static_cache.next_evict_idx = 0
 	global_static_cache.version = 0
 }
