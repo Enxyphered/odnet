@@ -7,7 +7,7 @@ import "core:testing"
 test_mime_lookup :: proc(t: ^testing.T) {
 	testing.expect_value(t, mime_lookup("styles.css"), "text/css; charset=utf-8")
 	testing.expect_value(t, mime_lookup("index.html"), "text/html; charset=utf-8")
-	testing.expect_value(t, mime_lookup("app.js"), "application/javascript; charset=utf-8")
+	testing.expect_value(t, mime_lookup("app.js"), "text/javascript; charset=utf-8")
 	testing.expect_value(t, mime_lookup("logo.svg"), "image/svg+xml")
 	testing.expect_value(t, mime_lookup("image.png"), "image/png")
 	testing.expect_value(t, mime_lookup("font.woff2"), "font/woff2")

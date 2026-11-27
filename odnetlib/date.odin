@@ -8,7 +8,9 @@ Date_Cache :: struct {
 	last_sec: i64,
 }
 
+@(rodata)
 DAYS := [7]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
+@(rodata)
 MONTHS := [12]string{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
 
 @(thread_local)
@@ -68,9 +70,13 @@ format_http_date_time :: proc(t: time.Time, buf: []u8) -> string {
 	return string(buf[:29])
 }
 
+// Returns the current UTC HTTP-date string cached per thread for the current second.
+// Note: the returned string aliases thread-local storage (tl_date_cache.buffer) and
+// is invalidated on the next call to update_date_cache() on the same thread when the
+// second rolls over; callers that need to retain it beyond immediate use must clone it.
 update_date_cache :: proc() -> string {
 	now := time.now()
-	sec := time.to_unix_nanoseconds(now) / 1e9
+	sec := time.to_unix_nanoseconds(now) / 1_000_000_000
 
 	if sec != tl_date_cache.last_sec || len(tl_date_cache.date_str) == 0 {
 		tl_date_cache.date_str = format_http_date_time(now, tl_date_cache.buffer[:])

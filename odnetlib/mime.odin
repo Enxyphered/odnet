@@ -22,10 +22,11 @@ mime_lookup_ext :: proc(ext: string) -> string {
 
 	switch string(buf[:len(e)]) {
 	// Text & Code
-	case "html", "htm":   return "text/html; charset=utf-8"
-	case "css":           return "text/css; charset=utf-8"
-	case "js", "mjs":     return "application/javascript; charset=utf-8"
-	case "json", "map":   return "application/json"
+	case "html", "htm":    return "text/html; charset=utf-8"
+	case "css":            return "text/css; charset=utf-8"
+	case "js", "mjs", "cjs": return "text/javascript; charset=utf-8"
+	case "json", "map":    return "application/json"
+	case "webmanifest":    return "application/manifest+json"
 	case "txt", "md":     return "text/plain; charset=utf-8"
 	case "xml":           return "application/xml"
 	case "csv":           return "text/csv; charset=utf-8"

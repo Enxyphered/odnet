@@ -25,6 +25,11 @@ test_escape_string :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	escaped := escape_string("<div class=\"box\">&'hi'</div>", context.temp_allocator)
 	testing.expect_value(t, escaped, "&lt;div class=&quot;box&quot;&gt;&amp;&#39;hi&#39;&lt;/div&gt;")
+
+	testing.expect_value(t, escape_string(""), "")
+	escape_html(nil, "ignored")
+	write_raw(nil, "ignored")
+	write_escaped(nil, "ignored")
 }
 
 @(test)

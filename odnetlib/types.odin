@@ -121,7 +121,9 @@ Request :: struct {
 }
 
 get_param :: proc(req: ^Request, key: string) -> (string, bool) {
-	for i in 0..<req.num_params {
+	if req == nil do return "", false
+	n := clamp(req.num_params, 0, len(req.params))
+	for i in 0 ..< n {
 		if req.params[i].key == key {
 			return req.params[i].value, true
 		}
@@ -130,7 +132,9 @@ get_param :: proc(req: ^Request, key: string) -> (string, bool) {
 }
 
 get_header :: proc(req: ^Request, key: string) -> (string, bool) {
-	for i in 0..<req.num_headers {
+	if req == nil do return "", false
+	n := clamp(req.num_headers, 0, len(req.headers))
+	for i in 0 ..< n {
 		if ascii_equal_case_insensitive(req.headers[i].name, key) {
 			return req.headers[i].value, true
 		}
@@ -201,8 +205,22 @@ get_query_param :: proc(query_str: string, key: string, allocator := context.tem
 	return "", false
 }
 
+@(private)
+is_form_urlencoded :: proc(req: ^Request) -> bool {
+	ct, ok := get_header(req, "Content-Type")
+	if !ok do return true
+	if semi := strings.index_byte(ct, ';'); semi >= 0 {
+		ct = ct[:semi]
+	}
+	ct = strings.trim_space(ct)
+	return len(ct) == 0 || ascii_equal_case_insensitive(ct, "application/x-www-form-urlencoded")
+}
+
+// Looks up a form parameter by key. Parses req.body only when Content-Type is absent,
+// empty, or application/x-www-form-urlencoded; otherwise falls back to req.query.
 get_form_value :: proc(req: ^Request, key: string, allocator := context.temp_allocator) -> (string, bool) {
-	if len(req.body) > 0 {
+	if req == nil do return "", false
+	if len(req.body) > 0 && is_form_urlencoded(req) {
 		if val, ok := get_query_param(string(req.body), key, allocator); ok {
 			return val, true
 		}
@@ -245,10 +263,10 @@ contains_crlf_or_nul :: proc(s: string) -> bool {
 }
 
 response_add_header :: proc(res: ^Response, name: string, value: string) -> bool {
-	if contains_crlf_or_nul(name) || contains_crlf_or_nul(value) {
+	if res == nil || len(name) == 0 || contains_crlf_or_nul(name) || contains_crlf_or_nul(value) {
 		return false
 	}
-	if res.num_headers < len(res.headers) {
+	if res.num_headers >= 0 && res.num_headers < len(res.headers) {
 		res.headers[res.num_headers] = Header{name = name, value = value}
 		res.num_headers += 1
 		return true
@@ -256,16 +274,18 @@ response_add_header :: proc(res: ^Response, name: string, value: string) -> bool
 	return false
 }
 
+// Sets the response body and content type. If content_type contains CR, LF, or NUL,
+// it falls back to "application/octet-stream" to prevent header injection.
 response_set_body :: proc(res: ^Response, body: []u8, content_type: string = "text/plain; charset=utf-8") {
 	res.body = body
-	res.content_type = content_type
+	res.content_type = "application/octet-stream" if contains_crlf_or_nul(content_type) else content_type
 	if res.status == Status_Code(0) do res.status = .OK
 }
 
+// Sets the response body from a string and content type. Rejects CR, LF, or NUL in
+// content_type by falling back to "application/octet-stream".
 response_set_body_string :: proc(res: ^Response, body_str: string, content_type: string = "text/plain; charset=utf-8") {
-	res.body = transmute([]u8)body_str
-	res.content_type = content_type
-	if res.status == Status_Code(0) do res.status = .OK
+	response_set_body(res, transmute([]u8)body_str, content_type)
 }
 
 response_set_json :: proc(res: ^Response, json_str: string) {
