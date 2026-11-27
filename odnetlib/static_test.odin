@@ -320,34 +320,41 @@ test_static_cache_in_memory_eviction_protection :: proc(t: ^testing.T) {
 	defer reset_static_cache()
 
 	// Fill MAX_CACHED_FILES - 1 slots with in_memory = true and 1 slot with in_memory = false
-	sync.rw_mutex_lock(&global_static_cache.rw_lock)
-	for i in 0 ..< MAX_CACHED_FILES - 1 {
-		idx := static_cache_alloc_slot()
-		testing.expect_value(t, idx, i)
-		global_static_cache.files[idx] = Cached_File{
-			path      = fmt.aprintf("in_mem_%d.txt", i),
-			in_memory = true,
+	setup_ok := (proc(t: ^testing.T) -> bool {
+		sync.rw_mutex_lock(&global_static_cache.rw_lock)
+		defer sync.rw_mutex_unlock(&global_static_cache.rw_lock)
+
+		for i in 0 ..< MAX_CACHED_FILES - 1 {
+			idx := static_cache_alloc_slot()
+			testing.expect_value(t, idx, i)
+			if idx < 0 do return false
+			global_static_cache.files[idx] = Cached_File{
+				path      = fmt.aprintf("in_mem_%d.txt", i),
+				in_memory = true,
+				valid     = true,
+			}
+		}
+		evictable_idx := static_cache_alloc_slot()
+		testing.expect_value(t, evictable_idx, MAX_CACHED_FILES - 1)
+		if evictable_idx < 0 do return false
+		global_static_cache.files[evictable_idx] = Cached_File{
+			path      = strings.clone("evictable.txt"),
+			in_memory = false,
 			valid     = true,
 		}
-	}
-	evictable_idx := static_cache_alloc_slot()
-	testing.expect_value(t, evictable_idx, MAX_CACHED_FILES - 1)
-	global_static_cache.files[evictable_idx] = Cached_File{
-		path      = strings.clone("evictable.txt"),
-		in_memory = false,
-		valid     = true,
-	}
 
-	// Subsequent allocations must skip all in_memory slots and only return evictable_idx
-	for _ in 0 ..< 5 {
-		got := static_cache_alloc_slot()
-		testing.expect_value(t, got, evictable_idx)
-	}
+		// Subsequent allocations must skip all in_memory slots and only return evictable_idx
+		for _ in 0 ..< 5 {
+			got := static_cache_alloc_slot()
+			testing.expect_value(t, got, evictable_idx)
+		}
 
-	// Mark the last slot as in_memory too -> alloc must return -1
-	global_static_cache.files[evictable_idx].in_memory = true
-	testing.expect_value(t, static_cache_alloc_slot(), -1)
-	sync.rw_mutex_unlock(&global_static_cache.rw_lock)
+		// Mark the last slot as in_memory too -> alloc must return -1
+		global_static_cache.files[evictable_idx].in_memory = true
+		testing.expect_value(t, static_cache_alloc_slot(), -1)
+		return true
+	})(t)
+	if !setup_ok do return
 
 	// serve_file must fall back to uncached serving without evicting any in_memory slot
 	test_file := "test_static_uncached_fallback.txt"
