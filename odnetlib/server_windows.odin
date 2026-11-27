@@ -62,6 +62,7 @@ Windows_Engine :: struct {
 	server:          ^Server,
 	iocp:            win.HANDLE,
 	listen_socket:   win.SOCKET,
+	listen_lock:     sync.RW_Mutex,
 	pool:            Connection_Pool,
 	slist_head:      SLIST_HEADER,
 	slist_entries:   []SLIST_ENTRY,
@@ -120,8 +121,14 @@ win_create_overlapped_socket :: proc() -> win.SOCKET {
 	)
 }
 
-win_update_accept_context :: proc(client: win.SOCKET, listener: win.SOCKET) -> bool {
-	listen_sock := listener
+win_update_accept_context :: proc(engine: ^Windows_Engine, client: win.SOCKET) -> bool {
+	sync.shared_lock(&engine.listen_lock)
+	defer sync.shared_unlock(&engine.listen_lock)
+
+	listen_sock := engine.listen_socket
+	if listen_sock == 0 || listen_sock == win.INVALID_SOCKET || !sync.atomic_load(&engine.server.running) {
+		return false
+	}
 	return win.setsockopt(
 		client,
 		win.SOL_SOCKET,
@@ -176,6 +183,14 @@ win_release_connection :: proc(engine: ^Windows_Engine, conn: ^Connection) {
 }
 
 win_post_accept :: proc(engine: ^Windows_Engine, ctx: ^Overlapped_Context) -> bool {
+	sync.shared_lock(&engine.listen_lock)
+	defer sync.shared_unlock(&engine.listen_lock)
+
+	listen_sock := engine.listen_socket
+	if listen_sock == 0 || listen_sock == win.INVALID_SOCKET || sync.atomic_load(&engine.lifecycle) == .Stopping {
+		return false
+	}
+
 	client_sock := win_create_overlapped_socket()
 	if client_sock == win.INVALID_SOCKET do return false
 
@@ -185,7 +200,7 @@ win_post_accept :: proc(engine: ^Windows_Engine, ctx: ^Overlapped_Context) -> bo
 	addr_len := win.DWORD(size_of(win.sockaddr_in) + 16)
 
 	success := win.AcceptEx(
-		engine.listen_socket,
+		listen_sock,
 		client_sock,
 		&ctx.accept_buf[0],
 		0,
@@ -462,12 +477,14 @@ win_worker_loop :: proc(data: rawptr) {
 						win.closesocket(client_sock)
 					}
 					if sync.atomic_load(&engine.server.running) && !win_post_accept(engine, ctx) {
-						fmt.eprintln("[odnetlib:win] Failed to re-post AcceptEx")
+						if sync.atomic_load(&engine.server.running) {
+							fmt.eprintln("[odnetlib:win] Failed to re-post AcceptEx")
+						}
 					}
 					continue
 				}
 
-				if !win_update_accept_context(client_sock, engine.listen_socket) || !win_set_socket_options(client_sock) {
+				if !win_update_accept_context(engine, client_sock) || !win_set_socket_options(client_sock) {
 					if client_sock != 0 && client_sock != win.INVALID_SOCKET {
 						win.closesocket(client_sock)
 					}
@@ -488,7 +505,9 @@ win_worker_loop :: proc(data: rawptr) {
 				}
 
 				if sync.atomic_load(&engine.server.running) && !win_post_accept(engine, ctx) {
-					fmt.eprintln("[odnetlib:win] Failed to re-post AcceptEx")
+					if sync.atomic_load(&engine.server.running) {
+						fmt.eprintln("[odnetlib:win] Failed to re-post AcceptEx")
+					}
 				}
 
 			case .Read, .Write:
@@ -508,10 +527,12 @@ win_cleanup_engine :: proc(engine: ^Windows_Engine) {
 		context.allocator = alloc
 	}
 
+	sync.lock(&engine.listen_lock)
 	if engine.listen_socket != 0 && engine.listen_socket != win.INVALID_SOCKET {
 		win.closesocket(engine.listen_socket)
 		engine.listen_socket = win.INVALID_SOCKET
 	}
+	sync.unlock(&engine.listen_lock)
 
 	if engine.iocp != nil && engine.iocp != win.INVALID_HANDLE_VALUE {
 		win.CloseHandle(engine.iocp)
@@ -757,10 +778,12 @@ stop_windows_server :: proc(server: ^Server) {
 	sync.atomic_store(&engine.lifecycle, Win_Lifecycle_State.Stopping)
 	sync.atomic_store(&server.running, false)
 
+	sync.lock(&engine.listen_lock)
 	if engine.listen_socket != 0 && engine.listen_socket != win.INVALID_SOCKET {
 		win.closesocket(engine.listen_socket)
 		engine.listen_socket = win.INVALID_SOCKET
 	}
+	sync.unlock(&engine.listen_lock)
 
 	if engine.iocp != nil && engine.iocp != win.INVALID_HANDLE_VALUE {
 		for _ in 0..<len(engine.workers) {
